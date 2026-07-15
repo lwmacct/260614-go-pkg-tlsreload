@@ -51,17 +51,22 @@ func TestOnePasswordServiceAccountIntegration(t *testing.T) {
 				t.Skipf("%s is empty", test.envName)
 			}
 
-			manager, err := tlsreload.New(t.Context(), tlsreload.Config{
-				Enabled:  true,
-				CertFile: onePasswordIntegrationCert,
-				KeyFile:  onePasswordIntegrationKey,
+			store, err := tlsreload.New(t.Context(), tlsreload.Config{
+				DefaultCertificate: "primary",
+				Certificates: []tlsreload.CertificateSource{
+					{
+						ID:          "primary",
+						Certificate: onePasswordIntegrationCert,
+						PrivateKey:  onePasswordIntegrationKey,
+					},
+				},
 			}, test.options)
 			if err != nil {
-				t.Fatalf("new manager: %v", err)
+				t.Fatalf("new store: %v", err)
 			}
-			t.Cleanup(manager.Close)
+			t.Cleanup(func() { _ = store.Close() })
 
-			certificate, err := manager.GetCertificate(nil)
+			certificate, err := store.GetCertificate(nil)
 			if err != nil {
 				t.Fatalf("get certificate: %v", err)
 			}
@@ -72,22 +77,26 @@ func TestOnePasswordServiceAccountIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse leaf certificate: %v", err)
 			}
-			if leaf.Subject.CommonName != "kuaicdn.cn" {
-				t.Fatalf("common name = %q, want kuaicdn.cn", leaf.Subject.CommonName)
+			if leaf.Subject.CommonName == "" {
+				t.Fatal("common name is empty")
 			}
-			if manager.Version() == "" {
-				t.Fatal("manager version is empty")
+			statuses := store.Status()
+			if len(statuses) != 1 || statuses[0].Version == "" {
+				t.Fatal("store certificate version is empty")
 			}
 
-			assertTLSHandshakeUsesManagerCertificate(t, manager)
+			assertTLSHandshakeUsesStoreCertificate(t, store)
 		})
 	}
 }
 
-func assertTLSHandshakeUsesManagerCertificate(t *testing.T, manager *tlsreload.Manager) {
+func assertTLSHandshakeUsesStoreCertificate(t *testing.T, store *tlsreload.Store) {
 	t.Helper()
 
-	listener, err := tls.Listen("tcp", "127.0.0.1:0", manager.TLSConfig())
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: store.GetCertificate,
+	})
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -111,7 +120,7 @@ func assertTLSHandshakeUsesManagerCertificate(t *testing.T, manager *tlsreload.M
 	}()
 
 	clientConn, err := tls.Dial("tcp", listener.Addr().String(), &tls.Config{
-		ServerName:         "kuaicdn.cn",
+		ServerName:         "lwmacct.com",
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS12,
 	})

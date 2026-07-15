@@ -4,269 +4,353 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 )
 
-var errMissingTLSFiles = errors.New("tls reload requires both cert file and key file")
-
 var errNoLocalWatchSources = errors.New("tls reload has no local file sources to watch")
 
 var newFSNotifyWatcher = fsnotify.NewWatcher
 
-type snapshot struct {
-	certificate tls.Certificate
-	version     string
+// Reload refreshes the selected certificate IDs. With no IDs, it refreshes all certificates.
+func (s *Store) Reload(ctx context.Context, ids ...string) error {
+	if s == nil {
+		return errors.New("tls certificate store is nil")
+	}
+	selected, err := s.selectCertificateIDs(ids)
+	if err != nil {
+		return err
+	}
+	return s.reloadMany(ctx, selected, true)
 }
 
-// Reload forces an immediate certificate refresh.
-func (m *Manager) Reload(ctx context.Context) error {
-	if m == nil {
-		return errors.New("tls manager is nil")
-	}
-	if !m.enabled {
-		return errors.New("tls manager is disabled")
-	}
-	return m.reload(ctx, true)
+// ReloadAll refreshes every configured certificate.
+func (s *Store) ReloadAll(ctx context.Context) error {
+	return s.Reload(ctx)
 }
 
-// GetCertificate implements tls.Config.GetCertificate.
-func (m *Manager) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	current := m.current.Load()
-	if current == nil {
-		return nil, errors.New("tls certificate not loaded")
+func (s *Store) selectCertificateIDs(ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return slices.Clone(s.order), nil
 	}
-	certificate := current.certificate
-	return &certificate, nil
+	selected := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, value := range ids {
+		id := strings.TrimSpace(value)
+		if _, exists := s.entries[id]; !exists {
+			return nil, fmt.Errorf("tls certificate %q is not configured", id)
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		selected = append(selected, id)
+	}
+	return selected, nil
 }
 
-// Version returns the active certificate material version.
-func (m *Manager) Version() string {
-	if m == nil {
-		return ""
+func (s *Store) reloadMany(ctx context.Context, ids []string, force bool) error {
+	reloadErrors := make([]error, len(ids))
+	var waitGroup sync.WaitGroup
+	for index, id := range ids {
+		waitGroup.Go(func() {
+			reloadErrors[index] = s.reloadOne(ctx, id, force)
+		})
 	}
-	current := m.current.Load()
-	if current == nil {
-		return ""
-	}
-	return current.version
+	waitGroup.Wait()
+	return errors.Join(reloadErrors...)
 }
 
-func (m *Manager) newWatcher() (*fsnotify.Watcher, error) {
-	paths, err := m.localWatchPaths()
+func (s *Store) reloadOne(ctx context.Context, id string, force bool) error {
+	entry := s.entries[id]
+	entry.reloadMu.Lock()
+	defer entry.reloadMu.Unlock()
+
+	next, err := s.loadCertificate(ctx, entry)
+	if err != nil {
+		entry.recordFailure(err)
+		return fmt.Errorf("reload tls certificate %q: %w", id, err)
+	}
+
+	current := s.registry.Load()
+	if !force && current != nil && current.byID[id].version == next.version {
+		entry.recordSuccess(time.Now())
+		return nil
+	}
+	if err := s.commitCertificate(next); err != nil {
+		entry.recordFailure(err)
+		return fmt.Errorf("reload tls certificate %q: %w", id, err)
+	}
+
+	loadedAt := time.Now()
+	entry.recordSuccess(loadedAt)
+	s.logInfo("tls certificate loaded", entry,
+		"version", next.version,
+		"server_names", next.serverNames,
+		"not_after", next.notAfter,
+	)
+	return nil
+}
+
+func (s *Store) loadCertificate(ctx context.Context, entry *certificateEntry) (*certificateSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	certPEM, keyPEM, err := readTLSLocations(
+		ctx,
+		entry.source.Certificate,
+		entry.source.PrivateKey,
+		s.loaderOptions,
+	)
 	if err != nil {
 		return nil, err
 	}
-	if len(paths) == 0 {
-		return nil, errNoLocalWatchSources
+
+	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse tls key pair: %w", err)
+	}
+	if len(certificate.Certificate) == 0 {
+		return nil, errors.New("tls certificate chain is empty")
+	}
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("parse tls leaf certificate: %w", err)
+	}
+	certificate.Leaf = leaf
+
+	return &certificateSnapshot{
+		id:          entry.source.ID,
+		certificate: certificate,
+		serverNames: certificateServerNames(leaf),
+		version:     tlsMaterialVersion(certPEM, keyPEM),
+		notAfter:    leaf.NotAfter,
+	}, nil
+}
+
+func (s *Store) commitCertificate(next *certificateSnapshot) error {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+
+	current := s.registry.Load()
+	if current == nil {
+		return errors.New("tls certificate registry is not loaded")
+	}
+	certificates := make(map[string]*certificateSnapshot, len(current.byID))
+	maps.Copy(certificates, current.byID)
+	certificates[next.id] = next
+
+	registry, err := buildRegistry(s.defaultID, s.order, certificates)
+	if err != nil {
+		return err
+	}
+	s.registry.Store(registry)
+	return nil
+}
+
+func buildRegistry(defaultID string, order []string, certificates map[string]*certificateSnapshot) (*registrySnapshot, error) {
+	defaultCertificate := certificates[defaultID]
+	if defaultCertificate == nil {
+		return nil, fmt.Errorf("tls default certificate %q is not loaded", defaultID)
 	}
 
-	dirs := make(map[string]struct{})
-	for _, watchPath := range paths {
-		dirs[filepath.Dir(watchPath)] = struct{}{}
+	registry := &registrySnapshot{
+		defaultCertificate: defaultCertificate,
+		byID:               make(map[string]*certificateSnapshot, len(certificates)),
+		exact:              make(map[string][]*certificateSnapshot),
+		wildcards:          make(map[string][]*certificateSnapshot),
+	}
+	for _, id := range order {
+		certificate := certificates[id]
+		if certificate == nil {
+			return nil, fmt.Errorf("tls certificate %q is not loaded", id)
+		}
+		if id != defaultID && len(certificate.serverNames) == 0 {
+			return nil, fmt.Errorf("tls certificate %q has no DNS subject alternative names", id)
+		}
+		registry.byID[id] = certificate
+		for _, serverName := range certificate.serverNames {
+			if strings.HasPrefix(serverName, "*.") {
+				registry.wildcards[serverName] = append(registry.wildcards[serverName], certificate)
+				continue
+			}
+			registry.exact[serverName] = append(registry.exact[serverName], certificate)
+		}
+	}
+	return registry, nil
+}
+
+func certificateServerNames(leaf *x509.Certificate) []string {
+	serverNames := make([]string, 0, len(leaf.DNSNames))
+	seen := make(map[string]struct{}, len(leaf.DNSNames))
+	for _, value := range leaf.DNSNames {
+		serverName := normalizeServerName(value)
+		if serverName == "" {
+			continue
+		}
+		if _, exists := seen[serverName]; exists {
+			continue
+		}
+		seen[serverName] = struct{}{}
+		serverNames = append(serverNames, serverName)
+	}
+	return serverNames
+}
+
+func normalizeServerName(value string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(value)), ".")
+}
+
+func wildcardServerName(serverName string) string {
+	_, suffix, found := strings.Cut(serverName, ".")
+	if !found {
+		return ""
+	}
+	return "*." + suffix
+}
+
+func (s *Store) newWatcher() (*fsnotify.Watcher, map[string][]string, error) {
+	watchIndex := make(map[string][]string)
+	watchDirs := make(map[string]struct{})
+	for _, id := range s.order {
+		entry := s.entries[id]
+		for _, location := range []string{entry.source.Certificate, entry.source.PrivateKey} {
+			_, scheme := parseLocation(location)
+			adapter := s.loaderOptions.adapters[scheme]
+			watcherAdapter, ok := adapter.(Watcher)
+			if !ok {
+				continue
+			}
+			paths, err := watcherAdapter.WatchPaths(location)
+			if err != nil {
+				return nil, nil, fmt.Errorf("resolve watch paths for tls certificate %q: %w", id, err)
+			}
+			for _, path := range paths {
+				canonical := canonicalWatchPath(path)
+				if !slices.Contains(watchIndex[canonical], id) {
+					watchIndex[canonical] = append(watchIndex[canonical], id)
+				}
+				watchDirs[filepath.Dir(canonical)] = struct{}{}
+			}
+		}
+	}
+	if len(watchIndex) == 0 {
+		return nil, nil, errNoLocalWatchSources
 	}
 
 	watcher, err := newFSNotifyWatcher()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	for dir := range dirs {
+	for dir := range watchDirs {
 		if err := watcher.Add(dir); err != nil {
 			_ = watcher.Close()
-			return nil, fmt.Errorf("watch tls directory %q: %w", dir, err)
+			return nil, nil, fmt.Errorf("watch tls directory %q: %w", dir, err)
 		}
 	}
-	m.watchPaths = paths
-	return watcher, nil
+	return watcher, watchIndex, nil
 }
 
-func (m *Manager) localWatchPaths() ([]string, error) {
-	seen := make(map[string]struct{})
-	var paths []string
-	for _, location := range []string{m.certFile, m.keyFile} {
-		_, scheme := parseLocation(location)
-		adapter := m.loaderOptions.adapters[scheme]
-		watcher, ok := adapter.(Watcher)
-		if !ok {
-			continue
-		}
-		watchPaths, err := watcher.WatchPaths(location)
-		if err != nil {
-			return nil, err
-		}
-		for _, watchPath := range watchPaths {
-			cleaned := filepath.Clean(watchPath)
-			if _, exists := seen[cleaned]; exists {
-				continue
-			}
-			seen[cleaned] = struct{}{}
-			paths = append(paths, cleaned)
-		}
-	}
-	return paths, nil
-}
-
-func (m *Manager) backgroundLoop(ctx context.Context) {
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if m.pollInterval > 0 {
-		timer = time.NewTimer(m.jitteredPollInterval())
-		timerCh = timer.C
-		defer timer.Stop()
-	}
-
-	var events <-chan fsnotify.Event
-	var watcherErrors <-chan error
-	if m.watcher != nil {
-		events = m.watcher.Events
-		watcherErrors = m.watcher.Errors
-	}
-
+func (s *Store) watchLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case event, ok := <-events:
+		case event, ok := <-s.watcher.Events:
 			if !ok {
-				events = nil
+				return
+			}
+			if !event.Has(fsnotify.Write) &&
+				!event.Has(fsnotify.Create) &&
+				!event.Has(fsnotify.Rename) &&
+				!event.Has(fsnotify.Remove) {
 				continue
 			}
-			if !m.shouldReloadForEvent(event) {
+			ids := s.watchIndex[canonicalWatchPath(event.Name)]
+			if len(ids) == 0 {
 				continue
 			}
-			if err := m.reload(ctx, false); err != nil {
-				m.logError("reload tls certificate from file event failed", "event", event.String(), "error", err)
+			if err := s.reloadMany(ctx, ids, false); err != nil {
+				s.logError("reload tls certificate from file event failed", "event", event.String(), "error", err)
 			}
-		case err, ok := <-watcherErrors:
+		case err, ok := <-s.watcher.Errors:
 			if !ok {
-				watcherErrors = nil
-				continue
+				return
 			}
-			m.logError("watch tls certificate files failed", "error", err)
-		case <-timerCh:
-			if err := m.reload(ctx, false); err != nil {
-				m.logError("reload tls certificate failed", "error", err)
-				resetTimer(timer, m.retryInterval)
-				continue
-			}
-			resetTimer(timer, m.jitteredPollInterval())
+			s.logError("watch tls certificate sources failed", "error", err)
 		}
 	}
 }
 
-func (m *Manager) shouldReloadForEvent(event fsnotify.Event) bool {
-	if !event.Has(fsnotify.Write) &&
-		!event.Has(fsnotify.Create) &&
-		!event.Has(fsnotify.Rename) &&
-		!event.Has(fsnotify.Remove) {
-		return false
-	}
-	for _, watchPath := range m.watchPaths {
-		if samePath(event.Name, watchPath) {
-			return true
+func (s *Store) pollLoop(ctx context.Context, id string) {
+	timer := time.NewTimer(s.jitteredPollInterval())
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if err := s.reloadOne(ctx, id, false); err != nil {
+				s.logError("reload tls certificate from poll failed", "certificate_id", id, "error", err)
+				resetTimer(timer, s.retryInterval)
+				continue
+			}
+			resetTimer(timer, s.jitteredPollInterval())
 		}
 	}
-	return false
 }
 
-func samePath(left, right string) bool {
-	leftAbs, leftErr := filepath.Abs(left)
-	rightAbs, rightErr := filepath.Abs(right)
-	if leftErr == nil && rightErr == nil {
-		return leftAbs == rightAbs
+func canonicalWatchPath(path string) string {
+	cleaned := filepath.Clean(path)
+	absolute, err := filepath.Abs(cleaned)
+	if err == nil {
+		return absolute
 	}
-	return filepath.Clean(left) == filepath.Clean(right)
+	return cleaned
 }
 
 func resetTimer(timer *time.Timer, duration time.Duration) {
-	if timer == nil {
-		return
+	if timer != nil {
+		timer.Reset(duration)
 	}
-	timer.Reset(duration)
 }
 
-func (m *Manager) jitteredPollInterval() time.Duration {
-	maxJitter := time.Duration(float64(m.pollInterval) * m.pollJitterRatio)
+func (s *Store) jitteredPollInterval() time.Duration {
+	maxJitter := time.Duration(float64(s.pollInterval) * s.pollJitterRatio)
 	if maxJitter <= 0 {
-		return m.pollInterval
+		return s.pollInterval
 	}
 	jitter, err := cryptorand.Int(cryptorand.Reader, big.NewInt(int64(maxJitter)+1))
 	if err != nil {
-		return m.pollInterval
+		return s.pollInterval
 	}
-	return m.pollInterval - time.Duration(jitter.Int64())
+	return s.pollInterval - time.Duration(jitter.Int64())
 }
 
-func (m *Manager) reload(ctx context.Context, force bool) error {
-	m.reloadMu.Lock()
-	defer m.reloadMu.Unlock()
-
-	material, err := m.loadMaterial(ctx)
-	if err != nil {
-		return err
-	}
-	if !force {
-		current := m.current.Load()
-		if current != nil && current.version == material.version {
-			return nil
-		}
-	}
-
-	certificate, err := tls.X509KeyPair(material.certPEM, material.keyPEM)
-	if err != nil {
-		return fmt.Errorf("load tls certificate: %w", err)
-	}
-
-	next := &snapshot{
-		certificate: certificate,
-		version:     material.version,
-	}
-	m.current.Store(next)
-	m.logInfo("tls certificate loaded", "version", next.version)
-	return nil
-}
-
-type material struct {
-	certPEM []byte
-	keyPEM  []byte
-	version string
-}
-
-func (m *Manager) loadMaterial(ctx context.Context) (material, error) {
-	if err := ctx.Err(); err != nil {
-		return material{}, err
-	}
-
-	certPEM, keyPEM, err := readTLSLocations(ctx, m.certFile, m.keyFile, m.loaderOptions)
-	if err != nil {
-		return material{}, err
-	}
-
-	return material{
-		certPEM: certPEM,
-		keyPEM:  keyPEM,
-		version: tlsMaterialVersion(certPEM, keyPEM),
-	}, nil
-}
-
-func (m *Manager) logInfo(msg string, args ...any) {
-	if m.logger == nil {
+func (s *Store) logInfo(message string, entry *certificateEntry, args ...any) {
+	if s.logger == nil {
 		return
 	}
-	args = append([]any{"cert_file", redactLocation(m.certFile), "key_file", redactLocation(m.keyFile)}, args...)
-	m.logger.Info(msg, args...)
+	args = append([]any{
+		"certificate_id", entry.source.ID,
+		"certificate", redactLocation(entry.source.Certificate),
+		"private_key", redactLocation(entry.source.PrivateKey),
+	}, args...)
+	s.logger.Info(message, args...)
 }
 
-func (m *Manager) logError(msg string, args ...any) {
-	if m.logger == nil {
-		return
+func (s *Store) logError(message string, args ...any) {
+	if s.logger != nil {
+		s.logger.Error(message, args...)
 	}
-	args = append([]any{"cert_file", redactLocation(m.certFile), "key_file", redactLocation(m.keyFile)}, args...)
-	m.logger.Error(msg, args...)
 }

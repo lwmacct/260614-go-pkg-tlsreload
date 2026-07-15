@@ -1,2 +1,2 @@
-// Package tlsreload provides file-backed hot-reloadable TLS certificates for Go servers.
+// Package tlsreload provides a hot-reloadable, SNI-aware certificate store for Go TLS servers.
 package tlsreload

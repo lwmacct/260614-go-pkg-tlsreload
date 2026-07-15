@@ -15,10 +15,7 @@ import (
 	"time"
 )
 
-func ExampleManager() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
+func ExampleStore() {
 	dir, err := os.MkdirTemp("", "tlsreload-example-*")
 	if err != nil {
 		return
@@ -35,21 +32,22 @@ func ExampleManager() {
 		return
 	}
 
-	manager, err := New(ctx, Config{
-		Enabled:      true,
-		CertFile:     certFile,
-		KeyFile:      keyFile,
-		PollInterval: 3 * time.Second,
-	}, Options{
-		MinVersion: tls.VersionTLS12,
-	})
+	store, err := New(context.Background(), Config{
+		DefaultCertificate: "main",
+		Certificates: []CertificateSource{
+			{ID: "main", Certificate: certFile, PrivateKey: keyFile},
+		},
+	}, Options{})
 	if err != nil {
 		return
 	}
-	defer manager.Close()
+	defer func() { _ = store.Close() }()
 
-	cfg := manager.TLSConfig()
-	fmt.Println(cfg.GetCertificate != nil && cfg.MinVersion == tls.VersionTLS12)
+	config := &tls.Config{
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: store.GetCertificate,
+	}
+	fmt.Println(config.GetCertificate != nil && config.MinVersion == tls.VersionTLS13)
 
 	// Output:
 	// true
@@ -60,24 +58,20 @@ func mustExampleTLSPair() ([]byte, []byte) {
 	if err != nil {
 		panic(err)
 	}
-
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject: pkix.Name{
-			CommonName: "example",
-		},
-		NotBefore:             time.Unix(0, 0),
-		NotAfter:              time.Unix(3600, 0),
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "example.com"},
+		DNSNames:              []string{"example.com"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 	}
-
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		panic(err)
 	}
-
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	return certPEM, keyPEM

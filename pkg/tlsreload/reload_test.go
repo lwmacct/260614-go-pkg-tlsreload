@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,400 +23,352 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestNewRequiresPaths(t *testing.T) {
-	_, err := New(t.Context(), Config{Enabled: true}, Options{})
-	require.Error(t, err)
-}
-
-func TestMustNewPanicsWhenTLSFilesAreMissing(t *testing.T) {
-	require.Panics(t, func() {
-		MustNew(t.Context(), Config{Enabled: true}, Options{})
-	})
-}
-
-func TestNewNormalizesPaths(t *testing.T) {
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
-	cert, key := mustGenerateTLSPair(t, "normalized")
-	require.NoError(t, os.WriteFile(certFile, cert, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key, 0o600))
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: " " + certFile + " ",
-		KeyFile:  " " + keyFile + " ",
-	}, Options{})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	require.Equal(t, certFile, manager.certFile)
-	require.Equal(t, keyFile, manager.keyFile)
-}
-
-func TestMustNewReturnsEnabledManager(t *testing.T) {
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
-	cert, key := mustGenerateTLSPair(t, "must-new")
-	require.NoError(t, os.WriteFile(certFile, cert, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key, 0o600))
-
-	manager := MustNew(t.Context(), Config{
-		Enabled:  true,
-		CertFile: certFile,
-		KeyFile:  keyFile,
-	}, Options{})
-	defer manager.Close()
-
-	current, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.NotNil(t, current)
-}
-
-func TestNewRejectsURIPaths(t *testing.T) {
-	_, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: "ftp://example.com/cert.pem",
-		KeyFile:  "key.pem",
-	}, Options{})
-	require.Error(t, err)
-}
-
-func TestNewLoadsCertificateFromHTTPS(t *testing.T) {
-	cert, key := mustGenerateTLSPair(t, "https")
-	server := newTLSMaterialServer(t, cert, key, "user", "pass")
-	defer server.Close()
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: server.URLWithUser("/fullchain.pem", "user", "pass"),
-		KeyFile:  server.URLWithUser("/privkey.pem", "user", "pass"),
-	}, Options{
-		HTTPClient: server.Client(),
-	})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	current, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, mustParseKeyPair(t, cert, key).Certificate[0], current.Certificate[0])
-	require.Nil(t, manager.watcher)
-}
-
-func TestNewRejectsHTTPByDefault(t *testing.T) {
-	cert, key := mustGenerateTLSPair(t, "http")
-	server := newTLSMaterialServer(t, cert, key, "", "")
-	defer server.Close()
-
-	_, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: server.HTTPURL("/fullchain.pem"),
-		KeyFile:  server.HTTPURL("/privkey.pem"),
-	}, Options{})
-	require.Error(t, err)
-}
-
-func TestNewLoadsCertificateFromHTTPWhenAllowed(t *testing.T) {
-	cert, key := mustGenerateTLSPair(t, "http-allowed")
-	server := newTLSMaterialServer(t, cert, key, "", "")
-	defer server.Close()
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: server.HTTPURL("/fullchain.pem"),
-		KeyFile:  server.HTTPURL("/privkey.pem"),
-	}, Options{
-		AllowInsecureHTTP: true,
-	})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	current, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, mustParseKeyPair(t, cert, key).Certificate[0], current.Certificate[0])
-}
-
-func TestNewLoadsCertificateFromAdapter(t *testing.T) {
-	cert, key := mustGenerateTLSPair(t, "op")
-	adapter := staticAdapter{
-		scheme: "op",
-		secrets: map[string]string{
-			"op://vault/item/fullchain": string(cert),
-			"op://vault/item/privkey":   string(key),
-		},
-	}
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: "op://vault/item/fullchain",
-		KeyFile:  "op://vault/item/privkey",
-	}, Options{
-		Adapters: []Adapter{adapter},
-	})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	current, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, mustParseKeyPair(t, cert, key).Certificate[0], current.Certificate[0])
-	require.Nil(t, manager.watcher)
-}
-
-func TestNewRejectsAdapterSchemeWithoutAdapter(t *testing.T) {
-	_, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: "op://vault/item/fullchain",
-		KeyFile:  "op://vault/item/privkey",
-	}, Options{})
-	require.ErrorContains(t, err, `unsupported tls material scheme "op"`)
-}
-
-func TestManagerKeepsPreviousCertificateOnAdapterReloadError(t *testing.T) {
-	cert, key := mustGenerateTLSPair(t, "op-stable")
-	ambiguousErr := errors.New("more than one item matched the secret reference query")
-	ambiguous := false
-	adapter := adapterFunc{
-		scheme: "op",
-		read: func(_ context.Context, location string) ([]byte, error) {
-			if ambiguous {
-				return nil, ambiguousErr
-			}
-			switch location {
-			case "op://vault/item/fullchain":
-				return cert, nil
-			case "op://vault/item/privkey":
-				return key, nil
-			default:
-				return nil, errors.New("secret not found")
-			}
-		},
-	}
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: "op://vault/item/fullchain",
-		KeyFile:  "op://vault/item/privkey",
-	}, Options{
-		Adapters: []Adapter{adapter},
-	})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	previous, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-
-	ambiguous = true
-	require.ErrorIs(t, manager.Reload(t.Context()), ambiguousErr)
-
-	current, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, previous.Certificate[0], current.Certificate[0])
-	require.Equal(t, tlsMaterialVersion(cert, key), manager.Version())
-}
-
-func TestNewRejectsNegativePollInterval(t *testing.T) {
-	_, err := New(t.Context(), Config{
-		Enabled:      true,
-		CertFile:     "cert.pem",
-		KeyFile:      "key.pem",
-		PollInterval: -time.Second,
-	}, Options{})
-	require.Error(t, err)
-}
-
-func TestManagerReloadsCertificateFromFileEvent(t *testing.T) {
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
-
-	cert1, key1 := mustGenerateTLSPair(t, "one")
-	cert2, key2 := mustGenerateTLSPair(t, "two")
-	require.NoError(t, os.WriteFile(certFile, cert1, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key1, 0o600))
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: certFile,
-		KeyFile:  keyFile,
-	}, Options{})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	initial, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, initial.Certificate[0], mustParseKeyPair(t, cert1, key1).Certificate[0])
-
-	require.NoError(t, os.WriteFile(certFile, cert2, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key2, 0o600))
-
-	require.Eventually(t, func() bool {
-		current, err := manager.GetCertificate(nil)
-		require.NoError(t, err)
-		return string(current.Certificate[0]) == string(mustParseKeyPair(t, cert2, key2).Certificate[0])
-	}, 2*time.Second, 10*time.Millisecond)
-}
-
-func TestManagerReloadsCertificateFromFallbackPoll(t *testing.T) {
+func TestStoreSelectsCertificatesBySNI(t *testing.T) {
 	disableFSWatcher(t)
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"example.com", "www.example.com"})
+	apiCert, apiKey := writeTLSFiles(t, "api", []string{"api.example.com", "alt.example.com"})
+	wildcardCert, wildcardKey := writeTLSFiles(t, "wildcard", []string{"*.service.example.com"})
 
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
+			{ID: "wildcard", Certificate: wildcardCert, PrivateKey: wildcardKey},
+		},
+	}, Options{})
 
-	cert1, key1 := mustGenerateTLSPair(t, "one")
-	cert2, key2 := mustGenerateTLSPair(t, "two")
-	require.NoError(t, os.WriteFile(certFile, cert1, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key1, 0o600))
+	assertSelectedCertificate(t, store, "api.example.com", apiCert, apiKey)
+	assertSelectedCertificate(t, store, "ALT.EXAMPLE.COM.", apiCert, apiKey)
+	assertSelectedCertificate(t, store, "one.service.example.com", wildcardCert, wildcardKey)
+	assertSelectedCertificate(t, store, "deep.one.service.example.com", defaultCert, defaultKey)
+	assertSelectedCertificate(t, store, "unknown.example.com", defaultCert, defaultKey)
+	assertSelectedCertificate(t, store, "", defaultCert, defaultKey)
 
-	manager, err := New(t.Context(), Config{
-		Enabled:      true,
-		CertFile:     certFile,
-		KeyFile:      keyFile,
-		PollInterval: 10 * time.Millisecond,
-	}, Options{
-		RetryInterval: 10 * time.Millisecond,
+	selected, err := store.GetCertificate(nil)
+	require.NoError(t, err)
+	defaultCertPEM := mustReadTestFile(t, defaultCert)
+	defaultKeyPEM := mustReadTestFile(t, defaultKey)
+	require.Equal(t, mustParseKeyPair(t, defaultCertPEM, defaultKeyPEM).Certificate[0], selected.Certificate[0])
+}
+
+func TestStoreUsesConfigurationOrderForOverlappingCertificates(t *testing.T) {
+	disableFSWatcher(t)
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"default.example.com"})
+	firstCert, firstKey := writeTLSFiles(t, "first", []string{"shared.example.com"})
+	secondCert, secondKey := writeTLSFiles(t, "second", []string{"shared.example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "first", Certificate: firstCert, PrivateKey: firstKey},
+			{ID: "second", Certificate: secondCert, PrivateKey: secondKey},
+		},
+	}, Options{})
+
+	assertSelectedCertificate(t, store, "shared.example.com", firstCert, firstKey)
+}
+
+func TestTLSHandshakeUsesSNISelectedCertificate(t *testing.T) {
+	disableFSWatcher(t)
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"lwmacct.com"})
+	streamCert, streamKey := writeTLSFiles(t, "stream", []string{"aigc.stream"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "stream", Certificate: streamCert, PrivateKey: streamKey},
+		},
+	}, Options{})
+
+	serverConn, clientConn := net.Pipe()
+	defer func() { _ = serverConn.Close() }()
+	defer func() { _ = clientConn.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	require.NoError(t, serverConn.SetDeadline(deadline))
+	require.NoError(t, clientConn.SetDeadline(deadline))
+	streamPEM := mustReadTestFile(t, streamCert)
+	rootCAs := x509.NewCertPool()
+	require.True(t, rootCAs.AppendCertsFromPEM(streamPEM))
+
+	serverTLS := tls.Server(serverConn, &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: store.GetCertificate,
 	})
+	clientTLS := tls.Client(clientConn, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: "aigc.stream",
+		RootCAs:    rootCAs,
+	})
+	serverError := make(chan error, 1)
+	go func() {
+		serverError <- serverTLS.HandshakeContext(t.Context())
+	}()
+	require.NoError(t, clientTLS.HandshakeContext(t.Context()))
+	require.NoError(t, <-serverError)
+
+	block, _ := pem.Decode(streamPEM)
+	require.NotNil(t, block)
+	require.Equal(t, block.Bytes, clientTLS.ConnectionState().PeerCertificates[0].Raw)
+}
+
+func TestStoreReloadUpdatesSANIndex(t *testing.T) {
+	disableFSWatcher(t)
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"default.example.com"})
+	apiCert, apiKey := writeTLSFiles(t, "api", []string{"old.example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
+		},
+	}, Options{})
+
+	nextCert, nextKey := mustGenerateTLSPair(t, "api-next", "new.example.com")
+	require.NoError(t, os.WriteFile(apiCert, nextCert, 0o600))
+	require.NoError(t, os.WriteFile(apiKey, nextKey, 0o600))
+	require.NoError(t, store.Reload(t.Context(), "api"))
+
+	assertSelectedCertificate(t, store, "old.example.com", defaultCert, defaultKey)
+	assertSelectedCertificate(t, store, "new.example.com", apiCert, apiKey)
+	require.Equal(t, []string{"new.example.com"}, store.Status()[1].ServerNames)
+}
+
+func TestReloadAllCommitsHealthyCertificatesAndRetainsFailedOnes(t *testing.T) {
+	disableFSWatcher(t)
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"default.example.com"})
+	apiCert, apiKey := writeTLSFiles(t, "api", []string{"api.example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
+		},
+	}, Options{})
+
+	previousAPI, err := store.GetCertificate(&tls.ClientHelloInfo{ServerName: "api.example.com"})
 	require.NoError(t, err)
-	defer manager.Close()
+	previousAPIDER := append([]byte(nil), previousAPI.Certificate[0]...)
+	previousStatuses := store.Status()
 
-	initial, err := manager.GetCertificate(nil)
+	nextDefaultCert, nextDefaultKey := mustGenerateTLSPair(t, "default-next", "default.example.com")
+	require.NoError(t, os.WriteFile(defaultCert, nextDefaultCert, 0o600))
+	require.NoError(t, os.WriteFile(defaultKey, nextDefaultKey, 0o600))
+	require.NoError(t, os.WriteFile(apiCert, []byte("bad certificate"), 0o600))
+	require.NoError(t, os.WriteFile(apiKey, []byte("bad private key"), 0o600))
+
+	err = store.ReloadAll(t.Context())
+	require.ErrorContains(t, err, `reload tls certificate "api"`)
+	assertSelectedCertificate(t, store, "default.example.com", defaultCert, defaultKey)
+
+	currentAPI, getErr := store.GetCertificate(&tls.ClientHelloInfo{ServerName: "api.example.com"})
+	require.NoError(t, getErr)
+	require.Equal(t, previousAPIDER, currentAPI.Certificate[0])
+
+	statuses := store.Status()
+	require.NotEqual(t, previousStatuses[0].Version, statuses[0].Version)
+	require.NoError(t, statuses[0].LastError)
+	require.Equal(t, previousStatuses[1].Version, statuses[1].Version)
+	require.Error(t, statuses[1].LastError)
+}
+
+func TestStoreRetainsCertificateDuringPartialUpdate(t *testing.T) {
+	disableFSWatcher(t)
+	certFile, keyFile := writeTLSFiles(t, "default", []string{"example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
+		},
+	}, Options{})
+	previous, err := store.GetCertificate(nil)
 	require.NoError(t, err)
-	require.Equal(t, initial.Certificate[0], mustParseKeyPair(t, cert1, key1).Certificate[0])
+	previousDER := append([]byte(nil), previous.Certificate[0]...)
 
-	require.NoError(t, os.WriteFile(certFile, cert2, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key2, 0o600))
+	nextCert, nextKey := mustGenerateTLSPair(t, "next", "example.com")
+	require.NoError(t, os.WriteFile(certFile, nextCert, 0o600))
+	require.Error(t, store.Reload(t.Context(), "default"))
+	current, err := store.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Equal(t, previousDER, current.Certificate[0])
 
+	require.NoError(t, os.WriteFile(keyFile, nextKey, 0o600))
+	require.NoError(t, store.Reload(t.Context(), "default"))
+	assertSelectedCertificate(t, store, "example.com", certFile, keyFile)
+}
+
+func TestStoreReloadsOnlyCertificateAffectedByFileEvent(t *testing.T) {
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"default.example.com"})
+	apiCert, apiKey := writeTLSFiles(t, "api", []string{"api.example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
+		},
+	}, Options{})
+	previousDefaultVersion := store.Status()[0].Version
+
+	nextCert, nextKey := mustGenerateTLSPair(t, "api-next", "api.example.com")
+	require.NoError(t, os.WriteFile(apiCert, nextCert, 0o600))
+	require.NoError(t, os.WriteFile(apiKey, nextKey, 0o600))
 	require.Eventually(t, func() bool {
-		current, err := manager.GetCertificate(nil)
-		require.NoError(t, err)
-		return string(current.Certificate[0]) == string(mustParseKeyPair(t, cert2, key2).Certificate[0])
+		return store.Status()[1].Version == tlsMaterialVersion(nextCert, nextKey)
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, previousDefaultVersion, store.Status()[0].Version)
+}
+
+func TestStoreReloadsEachCertificateFromIndependentPoller(t *testing.T) {
+	disableFSWatcher(t)
+	defaultCert, defaultKey := writeTLSFiles(t, "default", []string{"default.example.com"})
+	apiCert, apiKey := writeTLSFiles(t, "api", []string{"api.example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		PollInterval:       10 * time.Millisecond,
+		RetryInterval:      10 * time.Millisecond,
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
+			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
+		},
+	}, Options{})
+
+	nextCert, nextKey := mustGenerateTLSPair(t, "api-next", "api.example.com")
+	require.NoError(t, os.WriteFile(apiCert, nextCert, 0o600))
+	require.NoError(t, os.WriteFile(apiKey, nextKey, 0o600))
+	require.Eventually(t, func() bool {
+		return store.Status()[1].Version == tlsMaterialVersion(nextCert, nextKey)
 	}, time.Second, 10*time.Millisecond)
 }
 
-func TestManagerKeepsPreviousCertificateOnInvalidReload(t *testing.T) {
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
-
-	cert1, key1 := mustGenerateTLSPair(t, "stable")
-	require.NoError(t, os.WriteFile(certFile, cert1, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key1, 0o600))
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: certFile,
-		KeyFile:  keyFile,
+func TestReloadRejectsUnknownCertificateBeforeChangingAnything(t *testing.T) {
+	disableFSWatcher(t)
+	certFile, keyFile := writeTLSFiles(t, "default", []string{"example.com"})
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
+		},
 	}, Options{})
+	version := store.Status()[0].Version
+
+	err := store.Reload(t.Context(), "default", "unknown")
+	require.ErrorContains(t, err, `certificate "unknown" is not configured`)
+	require.Equal(t, version, store.Status()[0].Version)
+}
+
+func TestNewLoadsCertificatesFromHTTPS(t *testing.T) {
+	disableFSWatcher(t)
+	certPEM, keyPEM := mustGenerateTLSPair(t, "https", "https.example.com")
+	server := newTLSMaterialServer(t, certPEM, keyPEM, "user", "pass")
+	defer server.Close()
+
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{
+				ID:          "default",
+				Certificate: server.URLWithUser("/fullchain.pem", "user", "pass"),
+				PrivateKey:  server.URLWithUser("/privkey.pem", "user", "pass"),
+			},
+		},
+	}, Options{HTTPClient: server.Client()})
+	selected, err := store.GetCertificate(nil)
 	require.NoError(t, err)
-	defer manager.Close()
+	require.Equal(t, mustParseKeyPair(t, certPEM, keyPEM).Certificate[0], selected.Certificate[0])
+}
 
-	previous, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-
-	require.NoError(t, os.WriteFile(certFile, []byte("bad cert"), 0o600))
-	require.NoError(t, os.WriteFile(keyFile, []byte("bad key"), 0o600))
-
-	deadline := time.Now().Add(100 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		current, err := manager.GetCertificate(nil)
-		require.NoError(t, err)
-		require.Equal(t, previous.Certificate[0], current.Certificate[0])
-		time.Sleep(10 * time.Millisecond)
+func TestNewRejectsHTTPByDefaultAndAllowsItExplicitly(t *testing.T) {
+	disableFSWatcher(t)
+	certPEM, keyPEM := mustGenerateTLSPair(t, "http", "http.example.com")
+	server := newTLSMaterialServer(t, certPEM, keyPEM, "", "")
+	defer server.Close()
+	config := Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{
+				ID:          "default",
+				Certificate: server.HTTPURL("/fullchain.pem"),
+				PrivateKey:  server.HTTPURL("/privkey.pem"),
+			},
+		},
 	}
+
+	_, err := New(t.Context(), config, Options{})
+	require.Error(t, err)
+	store := newTestStore(t, config, Options{AllowInsecureHTTP: true})
+	selected, err := store.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Equal(t, mustParseKeyPair(t, certPEM, keyPEM).Certificate[0], selected.Certificate[0])
 }
 
-func TestManagerKeepsPreviousCertificateDuringPartialUpdate(t *testing.T) {
+func TestAdapterReloadFailureIsExposedInStatus(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTLSPair(t, "adapter", "adapter.example.com")
+	readError := false
+	adapter := adapterFunc{
+		scheme: "secret",
+		read: func(_ context.Context, location string) ([]byte, error) {
+			if readError {
+				return nil, errors.New("secret temporarily unavailable")
+			}
+			if location == "secret://certificate" {
+				return certPEM, nil
+			}
+			return keyPEM, nil
+		},
+	}
+	store := newTestStore(t, Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: "secret://certificate", PrivateKey: "secret://private-key"},
+		},
+	}, Options{Adapters: []Adapter{adapter}})
+	previous := store.Status()[0].Version
+
+	readError = true
+	require.Error(t, store.ReloadAll(t.Context()))
+	require.Equal(t, previous, store.Status()[0].Version)
+	require.ErrorContains(t, store.Status()[0].LastError, "temporarily unavailable")
+}
+
+func newTestStore(t *testing.T, config Config, options Options) *Store {
+	t.Helper()
+	store, err := New(t.Context(), config, options)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
+func assertSelectedCertificate(t *testing.T, store *Store, serverName, certFile, keyFile string) {
+	t.Helper()
+	selected, err := store.GetCertificate(&tls.ClientHelloInfo{ServerName: serverName})
+	require.NoError(t, err)
+	certPEM := mustReadTestFile(t, certFile)
+	keyPEM := mustReadTestFile(t, keyFile)
+	want := mustParseKeyPair(t, certPEM, keyPEM)
+	require.Equal(t, want.Certificate[0], selected.Certificate[0])
+}
+
+func writeTLSFiles(t *testing.T, commonName string, dnsNames []string) (string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "fullchain.pem")
 	keyFile := filepath.Join(dir, "privkey.pem")
-
-	cert1, key1 := mustGenerateTLSPair(t, "stable")
-	cert2, key2 := mustGenerateTLSPair(t, "next")
-	require.NoError(t, os.WriteFile(certFile, cert1, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key1, 0o600))
-
-	manager, err := New(t.Context(), Config{
-		Enabled:      true,
-		CertFile:     certFile,
-		KeyFile:      keyFile,
-		PollInterval: 10 * time.Millisecond,
-	}, Options{
-		RetryInterval: 10 * time.Millisecond,
-	})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	initial, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(certFile, cert2, 0o600))
-	time.Sleep(50 * time.Millisecond)
-
-	duringMismatch, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, initial.Certificate[0], duringMismatch.Certificate[0])
-
-	require.NoError(t, os.WriteFile(keyFile, key2, 0o600))
-	require.Eventually(t, func() bool {
-		current, err := manager.GetCertificate(nil)
-		require.NoError(t, err)
-		return string(current.Certificate[0]) == string(mustParseKeyPair(t, cert2, key2).Certificate[0])
-	}, time.Second, 10*time.Millisecond)
+	certPEM, keyPEM := mustGenerateTLSPair(t, commonName, dnsNames...)
+	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
+	return certFile, keyFile
 }
 
-func TestManualReload(t *testing.T) {
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
-
-	cert1, key1 := mustGenerateTLSPair(t, "one")
-	cert2, key2 := mustGenerateTLSPair(t, "two")
-	require.NoError(t, os.WriteFile(certFile, cert1, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key1, 0o600))
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: certFile,
-		KeyFile:  keyFile,
-	}, Options{})
+func mustReadTestFile(t *testing.T, path string) []byte {
+	t.Helper()
+	// #nosec G304 -- every caller passes a path created by t.TempDir in this test suite.
+	contents, err := os.ReadFile(path)
 	require.NoError(t, err)
-	defer manager.Close()
-
-	require.NoError(t, os.WriteFile(certFile, cert2, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key2, 0o600))
-	require.NoError(t, manager.Reload(t.Context()))
-
-	current, err := manager.GetCertificate(nil)
-	require.NoError(t, err)
-	require.Equal(t, mustParseKeyPair(t, cert2, key2).Certificate[0], current.Certificate[0])
-}
-
-func TestTLSConfigUsesConfiguredMinVersion(t *testing.T) {
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "fullchain.pem")
-	keyFile := filepath.Join(dir, "privkey.pem")
-	cert, key := mustGenerateTLSPair(t, "tls-config")
-	require.NoError(t, os.WriteFile(certFile, cert, 0o600))
-	require.NoError(t, os.WriteFile(keyFile, key, 0o600))
-
-	manager, err := New(t.Context(), Config{
-		Enabled:  true,
-		CertFile: certFile,
-		KeyFile:  keyFile,
-	}, Options{
-		MinVersion: tls.VersionTLS13,
-	})
-	require.NoError(t, err)
-	defer manager.Close()
-
-	cfg := manager.TLSConfig()
-	require.NotNil(t, cfg.GetCertificate)
-	require.Equal(t, uint16(tls.VersionTLS13), cfg.MinVersion)
+	return contents
 }
 
 func disableFSWatcher(t *testing.T) {
 	t.Helper()
-
 	previous := newFSNotifyWatcher
 	newFSNotifyWatcher = func() (*fsnotify.Watcher, error) {
 		return nil, errors.New("fsnotify disabled for test")
@@ -432,26 +385,23 @@ type tlsMaterialServer struct {
 
 func newTLSMaterialServer(t *testing.T, certPEM, keyPEM []byte, username, password string) *tlsMaterialServer {
 	t.Helper()
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if username != "" || password != "" {
-			gotUsername, gotPassword, ok := r.BasicAuth()
+			gotUsername, gotPassword, ok := request.BasicAuth()
 			if !ok || gotUsername != username || gotPassword != password {
-				w.WriteHeader(http.StatusUnauthorized)
+				writer.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 		}
-
-		switch r.URL.Path {
+		switch request.URL.Path {
 		case "/fullchain.pem":
-			_, _ = w.Write(certPEM)
+			_, _ = writer.Write(certPEM)
 		case "/privkey.pem":
-			_, _ = w.Write(keyPEM)
+			_, _ = writer.Write(keyPEM)
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			writer.WriteHeader(http.StatusNotFound)
 		}
 	})
-
 	return &tlsMaterialServer{
 		https: httptest.NewTLSServer(handler),
 		http:  httptest.NewServer(handler),
@@ -486,23 +436,6 @@ func (s *tlsMaterialServer) HTTPURL(path string) string {
 	return parsed.String()
 }
 
-type staticAdapter struct {
-	scheme  string
-	secrets map[string]string
-}
-
-func (a staticAdapter) Schemes() []string {
-	return []string{a.scheme}
-}
-
-func (a staticAdapter) Read(_ context.Context, location string) ([]byte, error) {
-	secret, ok := a.secrets[location]
-	if !ok {
-		return nil, errors.New("secret not found")
-	}
-	return []byte(secret), nil
-}
-
 type adapterFunc struct {
 	scheme string
 	read   func(context.Context, string) ([]byte, error)
@@ -516,25 +449,22 @@ func (a adapterFunc) Read(ctx context.Context, location string) ([]byte, error) 
 	return a.read(ctx, location)
 }
 
-func mustGenerateTLSPair(t *testing.T, commonName string) ([]byte, []byte) {
+func mustGenerateTLSPair(t *testing.T, commonName string, dnsNames ...string) ([]byte, []byte) {
 	t.Helper()
-
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-
 	template := &x509.Certificate{
 		SerialNumber:          mustRandomSerial(t),
 		Subject:               pkix.Name{CommonName: commonName},
+		DNSNames:              dnsNames,
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 	}
-
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
-
 	certPEM := pemEncode("CERTIFICATE", der)
 	keyPEM := pemEncode("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(key))
 	return certPEM, keyPEM
@@ -542,7 +472,6 @@ func mustGenerateTLSPair(t *testing.T, commonName string) ([]byte, []byte) {
 
 func mustRandomSerial(t *testing.T) *big.Int {
 	t.Helper()
-
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	require.NoError(t, err)
 	return serial

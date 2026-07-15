@@ -20,11 +20,11 @@ type loaderOptions struct {
 func readTLSLocations(ctx context.Context, certLocation, keyLocation string, options loaderOptions) ([]byte, []byte, error) {
 	certPEM, err := readTLSLocation(ctx, certLocation, options)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read tls cert file: %w", err)
+		return nil, nil, fmt.Errorf("read tls certificate: %w", err)
 	}
 	keyPEM, err := readTLSLocation(ctx, keyLocation, options)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read tls key file: %w", err)
+		return nil, nil, fmt.Errorf("read tls private key: %w", err)
 	}
 	return certPEM, keyPEM, nil
 }

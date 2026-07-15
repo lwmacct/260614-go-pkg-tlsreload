@@ -1,19 +1,26 @@
 # tlsreload
 
-面向 Go 服务的文件证书热重载工具。
+面向 Go TLS 服务的多证书热重载仓库。
 
-`tlsreload` 会从本地文件、HTTP(S) 或外部 adapter 加载证书和私钥，为 `net/http` 提供可直接使用的
-`tls.Config`。后续重载失败时，会继续使用上一份有效证书，避免服务因为
-证书文件短暂不完整或内容错误而中断 TLS 握手。
+`tlsreload` 从本地文件、HTTP(S) 或外部 adapter 加载多组证书和私钥，根据证书的
+DNS Subject Alternative Names（SAN）自动建立 SNI 索引，并提供可直接赋给
+`tls.Config.GetCertificate` 的回调。证书更新失败时只保留该证书的上一份有效版本，
+不会阻塞其他证书更新。
 
 ## 功能
 
-- 使用文件系统事件监听证书和私钥变化。
-- 监听父目录而不是单个文件，可覆盖临时文件写入后 rename 替换的更新方式。
-- 支持 `https://`、`http://` 和通过 adapter 解析的 `op://`、`vault://`、`git://`、`s3://` 证书来源。
-- 支持通过配置间隔启用兜底轮询。
-- 部分写入或无效更新时保留上一份有效证书。
-- 支持通过 `Reload(ctx)` 手动触发重载。
+- 同一服务加载多组证书，并根据客户端 SNI 自动选择。
+- 支持精确域名、单层通配符域名，以及同一域名的多个候选证书。
+- SNI 未匹配或客户端未发送 SNI 时使用显式配置的默认证书。
+- 使用文件系统事件定向重载受影响的证书。
+- 监听父目录，可覆盖临时文件写入后 rename 替换的更新方式。
+- 每张证书使用独立兜底轮询和失败重试，不互相阻塞。
+- 无效证书、私钥不匹配或部分写入时保留上一份有效证书。
+- 支持本地路径、`file://`、HTTP(S) 以及外部 adapter 来源。
+- 支持手动重载指定证书或全部证书，并提供证书状态查询。
+
+本包只管理证书生命周期。TLS 最低版本、CipherSuites、ALPN、客户端证书认证等策略由
+应用自己的 `tls.Config` 管理。
 
 ## 安装
 
@@ -23,154 +30,174 @@ go get github.com/lwmacct/260614-go-pkg-tlsreload
 
 ## 使用
 
-应用配置装配使用 `Config` 和 `Options` 创建 `Manager`。`Config` 适合直接嵌入应用配置文件或 CLI flag 结构；`Options` 用于 logger、TLS 最低版本等运行时对象。
-
 ```go
 package main
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 
 	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
 )
 
 func main() {
-	ctx := context.Background()
-
-	manager, err := tlsreload.New(ctx, tlsreload.Config{
-		Enabled:      true,
-		CertFile:     "/etc/ssl/fullchain.pem",
-		KeyFile:      "/etc/ssl/privkey.pem",
+	store, err := tlsreload.New(context.Background(), tlsreload.Config{
+		DefaultCertificate: "main",
+		Certificates: []tlsreload.CertificateSource{
+			{
+				ID:          "main",
+				Certificate: "/etc/ssl/example/fullchain.pem",
+				PrivateKey:  "/etc/ssl/example/privkey.pem",
+			},
+			{
+				ID:          "api",
+				Certificate: "/etc/ssl/api/fullchain.pem",
+				PrivateKey:  "/etc/ssl/api/privkey.pem",
+			},
+		},
 	}, tlsreload.Options{})
 	if err != nil {
 		panic(err)
 	}
-	defer manager.Close()
+	defer func() { _ = store.Close() }()
 
 	server := &http.Server{
-		Addr:      ":443",
-		Handler:   http.DefaultServeMux,
-		TLSConfig: manager.TLSConfig(),
+		Addr:    ":443",
+		Handler: http.DefaultServeMux,
+		TLSConfig: &tls.Config{
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: store.GetCertificate,
+		},
 	}
 
 	panic(server.ListenAndServeTLS("", ""))
 }
 ```
 
+`Certificates` 中的顺序是候选证书的优先顺序。多个证书包含相同 SAN 时，仓库依次调用
+`tls.ClientHelloInfo.SupportsCertificate`，选择客户端支持的第一个证书。这可用于为同一域名
+同时提供 RSA 和 ECDSA 证书。
+
+## SNI 选择规则
+
+域名只从叶子证书的 DNS SAN 获取，不读取 Common Name，也不需要在配置中重复声明域名。
+
+选择顺序如下：
+
+1. 精确匹配，例如 `api.example.com`。
+2. 单层通配符匹配，例如 `*.service.example.com` 匹配
+   `one.service.example.com`，但不匹配 `deep.one.service.example.com`。
+3. 使用 `DefaultCertificate` 指定的证书。
+
+非默认证书必须至少包含一个 DNS SAN，否则启动或该证书的后续重载会失败。默认证书可以
+没有 DNS SAN，用于无 SNI、IP 访问或未知域名回退。
+
+证书轮换后 SAN 发生变化时，SNI 索引会随成功加载的新证书一起原子更新。
+
 ## 重载行为
 
-本地文件来源会使用文件系统事件触发重载。`Config.PollInterval` 作为兜底轮询间隔，用于覆盖事件丢失、watcher 受限或远端来源变化的场景。
+本地来源通过文件系统事件触发定向重载。每张证书同时拥有独立的兜底轮询器，用于覆盖
+事件丢失、watcher 不可用或远端来源变化。
 
-- `PollInterval > 0`：按该间隔启用兜底轮询。
-- 未配置 `PollInterval` 时使用默认 `5 * time.Minute`。
-- `Options.PollJitterRatio`：兜底轮询成功后按比例加入向下随机抖动，默认 `0.10`，
-  即实际间隔在 `PollInterval * 90%` 到 `PollInterval` 之间。
-- `RetryInterval`：兜底轮询重载失败后，下次兜底轮询前的等待时间。
+- `PollInterval > 0`：兜底轮询间隔。
+- 未配置 `PollInterval`：默认 `5 * time.Minute`。
+- `RetryInterval > 0`：单张证书重载失败后的重试间隔。
+- 未配置 `RetryInterval`：默认 `2 * time.Second`。
+- `Options.PollJitterRatio`：成功轮询后的向下随机抖动比例，默认 `0.10`。
 
-首次加载必须成功。启动后如果重载失败，配置了 logger 时会记录错误，
-并继续使用上一份有效证书。
+首次创建 `Store` 时所有证书都必须成功加载。启动后的重载按证书独立提交：成功的证书立即
+生效，失败的证书保留旧版本。`ReloadAll` 可能因此返回聚合错误，同时仍成功更新其中一部分
+证书。
+
+```go
+err := store.Reload(ctx, "api", "admin") // 只重载指定证书
+err = store.ReloadAll(ctx)               // 重载全部证书
+err = store.Reload(ctx)                  // 等价于 ReloadAll
+```
+
+## 状态查询
+
+```go
+for _, status := range store.Status() {
+	fmt.Printf(
+		"id=%s names=%v version=%s expires=%s last_reload=%s error=%v\n",
+		status.ID,
+		status.ServerNames,
+		status.Version,
+		status.NotAfter,
+		status.LastReload,
+		status.LastError,
+	)
+}
+```
+
+`Status` 按 `Config.Certificates` 的配置顺序返回。`LastError` 只代表最近一次重载错误，
+不表示当前没有可用证书；发生错误时当前活动版本会继续提供 TLS 握手。
 
 ## 证书来源
 
-`Config.CertFile` 和 `Config.KeyFile` 支持以下格式：
+`CertificateSource.Certificate` 和 `CertificateSource.PrivateKey` 支持：
 
 - 本地路径：`/etc/ssl/fullchain.pem`
 - 文件 URI：`file:///etc/ssl/fullchain.pem`
 - HTTPS URL：`https://user:pass@example.com/fullchain.pem`
 - HTTP URL：`http://example.com/fullchain.pem`，需要 `Options.AllowInsecureHTTP`
-- 1Password secret reference：`op://vault/item/field`
-- Vault secret field：`vault://secret/data/prod/tls?field=fullchain`
-- Git repository file：`git://repo-name/path/in/repo.pem?ref=main`
-- S3 object：`s3://bucket-name/path/in/bucket.pem?versionId=...`
+- 1Password：`op://vault/item/field`
+- Vault：`vault://secret/data/prod/tls?field=fullchain`
+- Git：`git://repo-name/path/in/repo.pem?ref=main`
+- S3：`s3://bucket-name/path/in/bucket.pem?versionId=...`
 
-HTTP(S) URL 支持通过 URL userinfo 设置 Basic Auth。日志会隐藏 URL 中的密码。
+HTTP(S) URL 可以通过 URL userinfo 设置 Basic Auth，日志会隐藏密码。
 
-## 适配器用法
+## Adapters
 
-所有证书来源都通过 adapter 读取。`file`、`http`、`https` adapters 默认注册，所以本地路径、
-`file://`、`https://` 可直接使用，`http://` 仍需要 `Options.AllowInsecureHTTP`。
-`op://`、`vault://`、`git://`、`s3://` 等外部来源需要通过 `Options.Adapters`
-显式注入适配器。主包只直接依赖默认 adapters，不直接依赖 1Password、Vault、Git 或 S3
-SDK，避免不使用相关来源的项目被迫引入额外依赖。
+所有来源都通过 `Adapter` 读取。`file`、`http` 和 `https` adapters 默认注册；
+`op://`、`vault://`、`git://`、`s3://` 需要通过 `Options.Adapters` 显式注入。
 
-如果要完全自定义来源集合，可设置 `Options.DisableDefaultAdapters`，然后自行注册需要的
-adapters，包括 `pkg/adapters/file` 和 `pkg/adapters/http`。
+如果设置 `Options.DisableDefaultAdapters`，调用方需要自行注册包括 file 和 HTTP 在内的全部
+来源。
 
 ### 1Password
 
-如果要使用 1Password service account，可引入 `pkg/adapters/op`：
-
 ```go
-import (
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/op"
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
-)
-
-manager, err := tlsreload.New(ctx, config, tlsreload.Options{
+options := tlsreload.Options{
 	Adapters: []tlsreload.Adapter{
-		op.New(op.Options{
-			TokenEnv: op.DefaultTokenEnv,
-		}),
+		op.New(op.Options{TokenEnv: op.DefaultTokenEnv}),
 	},
-})
+}
 ```
 
-`op.Adapter` 默认从 `OP_SERVICE_ACCOUNT_TOKEN` 读取 token，也可以通过
-`Options.Token` 直接传入，或通过 `Options.TokenEnv` 指定环境变量名。同一个 vault
-中可能存在同名 item，生产配置建议使用 item ID 作为 `op://vault/item/field`
-中的 item 段，避免用户临时复制副本时造成名称解析歧义。
+`op.Adapter` 默认从 `OP_SERVICE_ACCOUNT_TOKEN` 读取 token。生产配置建议在
+`op://vault/item/field` 中使用 item ID，避免同名 item 造成歧义。
 
 ### Vault
 
-如果要从 HashiCorp Vault 读取证书材料，可引入 `pkg/adapters/vault`。raw logical
-path 可以直接写成 `vault://secret/data/prod/tls?field=fullchain`；KV v2 也可以使用
-便捷写法 `vault://secret/prod/tls?kv=v2&field=fullchain`，adapter 会读取
-`secret/data/prod/tls` 并从返回的 `data` 对象中取字段：
-
 ```go
-import (
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/vault"
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
-)
-
-manager, err := tlsreload.New(ctx, tlsreload.Config{
-	Enabled:  true,
-	CertFile: "vault://secret/prod/tls?kv=v2&field=fullchain",
-	KeyFile:  "vault://secret/prod/tls?kv=v2&field=privkey",
-}, tlsreload.Options{
-	Adapters: []tlsreload.Adapter{
-		vault.New(vault.Options{
-			Address:  "https://vault.example.com",
-			TokenEnv: vault.DefaultTokenEnv,
-		}),
+config := tlsreload.Config{
+	DefaultCertificate: "prod",
+	Certificates: []tlsreload.CertificateSource{
+		{
+			ID:          "prod",
+			Certificate: "vault://secret/prod/tls?kv=v2&field=fullchain",
+			PrivateKey:  "vault://secret/prod/tls?kv=v2&field=privkey",
+		},
 	},
-})
+}
+
+options := tlsreload.Options{
+	Adapters: []tlsreload.Adapter{
+		vault.New(vault.Options{Address: "https://vault.example.com"}),
+	},
+}
 ```
 
-`vault.Options.Client` 可注入已经完成认证的 Vault client；否则 adapter 会基于
-Vault 默认配置创建 client，并可通过 `Options.Address`、`Options.Token`、
-`Options.TokenEnv`、`Options.Namespace` 覆盖连接参数。KV v2 可在 URI 上追加
-`version` 查询参数读取指定版本。Vault 远端变化依赖
-`PollInterval` 或手动 `Reload(ctx)` 触发重新读取。
+Vault adapter 支持 raw logical path、KV v2 便捷路径、namespace、指定版本和注入已认证 client。
 
 ### Git
 
-如果要从 Git 仓库读取证书材料，可引入 `pkg/adapters/git`。`git://` URI 中的
-host 是仓库别名，真实仓库 URL 和认证信息通过 adapter options 配置，避免把凭据写进
-证书路径配置：
-
 ```go
-import (
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/git"
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
-)
-
-manager, err := tlsreload.New(ctx, tlsreload.Config{
-	Enabled:  true,
-	CertFile: "git://infra-certs/prod/fullchain.pem?ref=main",
-	KeyFile:  "git://infra-certs/prod/privkey.pem?ref=main",
-}, tlsreload.Options{
+options := tlsreload.Options{
 	Adapters: []tlsreload.Adapter{
 		git.New(git.Options{
 			CacheDir: "/var/cache/tlsreload/git",
@@ -182,69 +209,41 @@ manager, err := tlsreload.New(ctx, tlsreload.Config{
 			},
 		}),
 	},
-})
+}
 ```
 
-`git.Repository.Auth` 支持传入 go-git 的 auth method，也可以使用
-`git.BasicAuth`、`git.TokenAuth`、`git.SSHKey` 或
-`git.SSHKeyFromFile`。Git 远端变化依赖 `PollInterval` 或手动
-`Reload(ctx)` 触发重新读取。为了确保证书和私钥来自同一个 commit，adapter 默认会把
-同一个仓库和 ref 的解析结果短暂缓存；生产配置更建议使用 tag 或 commit SHA 作为
-`ref`。
+证书位置可使用 `git://infra-certs/prod/fullchain.pem?ref=main`。生产环境建议使用 tag 或
+commit SHA，确保内容可复现。
 
 ### S3
 
-如果要从 S3 或 S3-compatible 对象存储读取证书材料，可引入 `pkg/adapters/s3`。
-`s3://` URI 中只包含 bucket、object key 和可选 `versionId`，region、endpoint 和
-认证信息通过 adapter options 或 AWS SDK 默认配置链提供：
-
 ```go
-import (
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/s3"
-	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
-)
-
-manager, err := tlsreload.New(ctx, tlsreload.Config{
-	Enabled:  true,
-	CertFile: "s3://infra-certs/prod/fullchain.pem",
-	KeyFile:  "s3://infra-certs/prod/privkey.pem",
-}, tlsreload.Options{
+options := tlsreload.Options{
 	Adapters: []tlsreload.Adapter{
-		s3.New(s3.Options{
-			Region: "us-east-1",
-		}),
+		s3.New(s3.Options{Region: "us-east-1"}),
 	},
-})
+}
 ```
 
-对于 MinIO、Cloudflare R2 等 S3-compatible 服务，可配置自定义 endpoint、path-style
-和静态凭据：
-
-```go
-s3.New(s3.Options{
-	Region:       "auto",
-	Endpoint:     "https://s3.example.com",
-	UsePathStyle: true,
-	Credentials:  s3.StaticCredentials("access-key", "secret-key", ""),
-})
-```
-
-如果应用已经自行创建了 AWS S3 client，也可以通过 `Options.Client` 直接注入。
-S3 对象变化依赖 `PollInterval` 或手动 `Reload(ctx)` 触发重新读取。
+S3-compatible 服务可另外配置 endpoint、path-style 和静态凭据。
 
 ## API
 
 ```go
+type CertificateSource struct {
+	ID          string
+	Certificate string
+	PrivateKey  string
+}
+
 type Config struct {
-	Enabled      bool          `json:"enabled"   desc:"是否启用 HTTPS TLS"`
-	CertFile     string        `json:"cert-file" desc:"TLS 证书文件路径或 URI"`
-	KeyFile      string        `json:"key-file"  desc:"TLS 私钥文件路径或 URI"`
-	PollInterval time.Duration `json:"poll-interval" desc:"TLS 证书文件重载兜底轮询间隔，未配置时使用默认间隔"`
+	Certificates       []CertificateSource
+	DefaultCertificate string
+	PollInterval       time.Duration
+	RetryInterval      time.Duration
 }
 
 type Options struct {
-	MinVersion             uint16
-	RetryInterval          time.Duration
 	PollJitterRatio        float64
 	Logger                 *slog.Logger
 	AllowInsecureHTTP      bool
@@ -263,19 +262,13 @@ type Watcher interface {
 }
 ```
 
-`Config.PollInterval` 默认是 `5 * time.Minute`。`Options.PollJitterRatio` 默认是 `0.10`。
-`Options.MinVersion` 默认是 `tls.VersionTLS12`。`Options.RetryInterval` 默认是 `2 * time.Second`。
-默认 adapters 包含本地文件和 HTTP(S)；`Options.HTTPClient` 和
-`Options.AllowInsecureHTTP` 用于配置默认 HTTP adapter。
-
 主要方法：
 
 ```go
-manager, err := tlsreload.New(ctx, config, options)
-manager = tlsreload.MustNew(ctx, config, options)
-tlsConfig := manager.TLSConfig()
-enabled := manager.Enabled()
-err = manager.Reload(ctx)
-version := manager.Version()
-manager.Close()
+store, err := tlsreload.New(ctx, config, options)
+certificate, err := store.GetCertificate(clientHello)
+err = store.Reload(ctx, "certificate-id")
+err = store.ReloadAll(ctx)
+statuses := store.Status()
+err = store.Close()
 ```
