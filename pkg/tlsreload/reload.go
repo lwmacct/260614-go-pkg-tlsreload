@@ -302,7 +302,11 @@ func (s *Store) pollLoop(ctx context.Context, id string) {
 		case <-timer.C:
 			if err := s.reloadOne(ctx, id, false); err != nil {
 				s.logError("reload tls certificate from poll failed", "certificate_id", id, "error", err)
-				resetTimer(timer, s.retryInterval)
+				retryInterval := s.retryInterval
+				if retryInterval == 0 {
+					retryInterval = s.jitteredPollInterval()
+				}
+				resetTimer(timer, retryInterval)
 				continue
 			}
 			resetTimer(timer, s.jitteredPollInterval())

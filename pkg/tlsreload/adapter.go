@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -27,7 +28,7 @@ func newAdapterMap(adapters []Adapter) (map[string]Adapter, error) {
 
 	adapterMap := make(map[string]Adapter)
 	for _, adapter := range adapters {
-		if adapter == nil {
+		if isNilAdapter(adapter) {
 			return nil, errors.New("tls adapter must not be nil")
 		}
 		schemes := adapter.Schemes()
@@ -48,4 +49,12 @@ func newAdapterMap(adapters []Adapter) (map[string]Adapter, error) {
 		}
 	}
 	return adapterMap, nil
+}
+
+func isNilAdapter(adapter Adapter) bool {
+	if adapter == nil {
+		return true
+	}
+	value := reflect.ValueOf(adapter)
+	return value.Kind() == reflect.Pointer && value.IsNil()
 }

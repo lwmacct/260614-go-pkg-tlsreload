@@ -36,7 +36,7 @@ func TestStoreSelectsCertificatesBySNI(t *testing.T) {
 			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
 			{ID: "wildcard", Certificate: wildcardCert, PrivateKey: wildcardKey},
 		},
-	}, Options{})
+	})
 
 	assertSelectedCertificate(t, store, "api.example.com", apiCert, apiKey)
 	assertSelectedCertificate(t, store, "ALT.EXAMPLE.COM.", apiCert, apiKey)
@@ -64,7 +64,7 @@ func TestStoreUsesConfigurationOrderForOverlappingCertificates(t *testing.T) {
 			{ID: "first", Certificate: firstCert, PrivateKey: firstKey},
 			{ID: "second", Certificate: secondCert, PrivateKey: secondKey},
 		},
-	}, Options{})
+	})
 
 	assertSelectedCertificate(t, store, "shared.example.com", firstCert, firstKey)
 }
@@ -79,7 +79,7 @@ func TestTLSHandshakeUsesSNISelectedCertificate(t *testing.T) {
 			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
 			{ID: "stream", Certificate: streamCert, PrivateKey: streamKey},
 		},
-	}, Options{})
+	})
 
 	serverConn, clientConn := net.Pipe()
 	defer func() { _ = serverConn.Close() }()
@@ -122,7 +122,7 @@ func TestStoreReloadUpdatesSANIndex(t *testing.T) {
 			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
 			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
 		},
-	}, Options{})
+	})
 
 	nextCert, nextKey := mustGenerateTLSPair(t, "api-next", "new.example.com")
 	require.NoError(t, os.WriteFile(apiCert, nextCert, 0o600))
@@ -144,7 +144,7 @@ func TestReloadAllCommitsHealthyCertificatesAndRetainsFailedOnes(t *testing.T) {
 			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
 			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
 		},
-	}, Options{})
+	})
 
 	previousAPI, err := store.GetCertificate(&tls.ClientHelloInfo{ServerName: "api.example.com"})
 	require.NoError(t, err)
@@ -180,7 +180,7 @@ func TestStoreRetainsCertificateDuringPartialUpdate(t *testing.T) {
 		Certificates: []CertificateSource{
 			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
 		},
-	}, Options{})
+	})
 	previous, err := store.GetCertificate(nil)
 	require.NoError(t, err)
 	previousDER := append([]byte(nil), previous.Certificate[0]...)
@@ -206,7 +206,7 @@ func TestStoreReloadsOnlyCertificateAffectedByFileEvent(t *testing.T) {
 			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
 			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
 		},
-	}, Options{})
+	})
 	previousDefaultVersion := store.Status()[0].Version
 
 	nextCert, nextKey := mustGenerateTLSPair(t, "api-next", "api.example.com")
@@ -230,7 +230,7 @@ func TestStoreReloadsEachCertificateFromIndependentPoller(t *testing.T) {
 			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
 			{ID: "api", Certificate: apiCert, PrivateKey: apiKey},
 		},
-	}, Options{})
+	})
 
 	nextCert, nextKey := mustGenerateTLSPair(t, "api-next", "api.example.com")
 	require.NoError(t, os.WriteFile(apiCert, nextCert, 0o600))
@@ -248,7 +248,7 @@ func TestReloadRejectsUnknownCertificateBeforeChangingAnything(t *testing.T) {
 		Certificates: []CertificateSource{
 			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
 		},
-	}, Options{})
+	})
 	version := store.Status()[0].Version
 
 	err := store.Reload(t.Context(), "default", "unknown")
@@ -271,7 +271,7 @@ func TestNewLoadsCertificatesFromHTTPS(t *testing.T) {
 				PrivateKey:  server.URLWithUser("/privkey.pem", "user", "pass"),
 			},
 		},
-	}, Options{HTTPClient: server.Client()})
+	}, WithHTTPClient(server.Client()))
 	selected, err := store.GetCertificate(nil)
 	require.NoError(t, err)
 	require.Equal(t, mustParseKeyPair(t, certPEM, keyPEM).Certificate[0], selected.Certificate[0])
@@ -293,9 +293,10 @@ func TestNewRejectsHTTPByDefaultAndAllowsItExplicitly(t *testing.T) {
 		},
 	}
 
-	_, err := New(t.Context(), config, Options{})
+	_, err := New(t.Context(), config)
 	require.Error(t, err)
-	store := newTestStore(t, config, Options{AllowInsecureHTTP: true})
+	config.AllowInsecureHTTP = true
+	store := newTestStore(t, config)
 	selected, err := store.GetCertificate(nil)
 	require.NoError(t, err)
 	require.Equal(t, mustParseKeyPair(t, certPEM, keyPEM).Certificate[0], selected.Certificate[0])
@@ -321,7 +322,7 @@ func TestAdapterReloadFailureIsExposedInStatus(t *testing.T) {
 		Certificates: []CertificateSource{
 			{ID: "default", Certificate: "secret://certificate", PrivateKey: "secret://private-key"},
 		},
-	}, Options{Adapters: []Adapter{adapter}})
+	}, WithAdapters(adapter))
 	previous := store.Status()[0].Version
 
 	readError = true
@@ -330,9 +331,9 @@ func TestAdapterReloadFailureIsExposedInStatus(t *testing.T) {
 	require.ErrorContains(t, store.Status()[0].LastError, "temporarily unavailable")
 }
 
-func newTestStore(t *testing.T, config Config, options Options) *Store {
+func newTestStore(t *testing.T, config Config, options ...Option) *Store {
 	t.Helper()
-	store, err := New(t.Context(), config, options)
+	store, err := New(t.Context(), config, options...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	return store

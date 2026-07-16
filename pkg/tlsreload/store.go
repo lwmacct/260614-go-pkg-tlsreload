@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -23,16 +22,6 @@ const (
 	defaultRetryInterval = 2 * time.Second
 	defaultPollJitter    = 0.10
 )
-
-// Options supplies runtime dependencies used by a Store.
-type Options struct {
-	PollJitterRatio        float64
-	Logger                 *slog.Logger
-	AllowInsecureHTTP      bool
-	HTTPClient             *http.Client
-	Adapters               []Adapter
-	DisableDefaultAdapters bool
-}
 
 // CertificateStatus describes the active and most recent reload state of one certificate.
 type CertificateStatus struct {
@@ -95,28 +84,24 @@ type registrySnapshot struct {
 	wildcards          map[string][]*certificateSnapshot
 }
 
-// New loads every configured certificate and starts background reload activity.
-func New(ctx context.Context, config Config, options Options) (*Store, error) {
+// New loads every configured certificate and starts background reload
+// activity. Config.Enabled is intentionally ignored.
+func New(ctx context.Context, config Config, options ...Option) (*Store, error) {
+	config = config.clone()
+	runtime := storeOptions{}
+	for index, option := range options {
+		if option == nil {
+			return nil, fmt.Errorf("tls option %d is nil", index)
+		}
+		if err := option.apply(&runtime); err != nil {
+			return nil, fmt.Errorf("apply tls option %d: %w", index, err)
+		}
+	}
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if options.PollJitterRatio == 0 {
-		options.PollJitterRatio = defaultPollJitter
-	}
-	if options.PollJitterRatio < 0 || options.PollJitterRatio >= 1 {
-		return nil, errors.New("tls poll jitter ratio must be >= 0 and < 1")
-	}
 
-	pollInterval := config.PollInterval
-	if pollInterval == 0 {
-		pollInterval = defaultPollInterval
-	}
-	retryInterval := config.RetryInterval
-	if retryInterval == 0 {
-		retryInterval = defaultRetryInterval
-	}
-
-	adapters, err := newAdapterMap(effectiveAdapters(options))
+	adapters, err := newAdapterMap(effectiveAdapters(config, runtime))
 	if err != nil {
 		return nil, err
 	}
@@ -125,10 +110,10 @@ func New(ctx context.Context, config Config, options Options) (*Store, error) {
 	store := &Store{
 		defaultID:       strings.TrimSpace(config.DefaultCertificate),
 		entries:         make(map[string]*certificateEntry, len(config.Certificates)),
-		pollInterval:    pollInterval,
-		retryInterval:   retryInterval,
-		pollJitterRatio: options.PollJitterRatio,
-		logger:          options.Logger,
+		pollInterval:    config.PollInterval,
+		retryInterval:   config.RetryInterval,
+		pollJitterRatio: config.PollJitterRatio,
+		logger:          runtime.logger,
 		loaderOptions: loaderOptions{
 			adapters: adapters,
 		},
@@ -210,19 +195,19 @@ func normalizeCertificateSource(source CertificateSource) (CertificateSource, er
 	return source, nil
 }
 
-func effectiveAdapters(options Options) []Adapter {
-	if options.DisableDefaultAdapters {
-		return append([]Adapter(nil), options.Adapters...)
+func effectiveAdapters(config Config, options storeOptions) []Adapter {
+	if options.disableDefaultAdapters {
+		return append([]Adapter(nil), options.adapters...)
 	}
-	adapters := make([]Adapter, 0, 2+len(options.Adapters))
+	adapters := make([]Adapter, 0, 2+len(options.adapters))
 	adapters = append(adapters,
 		fileadapter.New(),
 		httpadapter.New(httpadapter.Options{
-			AllowInsecure: options.AllowInsecureHTTP,
-			Client:        options.HTTPClient,
+			AllowInsecure: config.AllowInsecureHTTP,
+			Client:        options.httpClient,
 		}),
 	)
-	return append(adapters, options.Adapters...)
+	return append(adapters, options.adapters...)
 }
 
 // GetCertificate implements tls.Config.GetCertificate using the active SNI registry.

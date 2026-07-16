@@ -42,21 +42,26 @@ import (
 )
 
 func main() {
-	store, err := tlsreload.New(context.Background(), tlsreload.Config{
-		DefaultCertificate: "main",
-		Certificates: []tlsreload.CertificateSource{
-			{
-				ID:          "main",
-				Certificate: "/etc/ssl/example/fullchain.pem",
-				PrivateKey:  "/etc/ssl/example/privkey.pem",
-			},
-			{
-				ID:          "api",
-				Certificate: "/etc/ssl/api/fullchain.pem",
-				PrivateKey:  "/etc/ssl/api/privkey.pem",
-			},
+	config := tlsreload.DefaultConfig()
+	config.Enabled = true
+	config.DefaultCertificate = "main"
+	config.Certificates = []tlsreload.CertificateSource{
+		{
+			ID:          "main",
+			Certificate: "/etc/ssl/example/fullchain.pem",
+			PrivateKey:  "/etc/ssl/example/privkey.pem",
 		},
-	}, tlsreload.Options{})
+		{
+			ID:          "api",
+			Certificate: "/etc/ssl/api/fullchain.pem",
+			PrivateKey:  "/etc/ssl/api/privkey.pem",
+		},
+	}
+	if !config.Enabled {
+		return
+	}
+
+	store, err := tlsreload.New(context.Background(), config)
 	if err != nil {
 		panic(err)
 	}
@@ -73,6 +78,24 @@ func main() {
 
 	panic(server.ListenAndServeTLS("", ""))
 }
+```
+
+`Config.Enabled` 是供应用配置文件和命令行 flag 绑定的应用层开关。`tlsreload` 本身不会读取
+它；调用方负责据此决定是否创建 `Store`、是否配置 HTTPS。这样 `Config.Validate()` 和 `New`
+只处理证书仓库自身的约束，不会因为一个上层开关跳过错误配置。
+
+加载部分 JSON 配置时，应先调用 `DefaultConfig()`，再将 JSON 覆盖到返回值上，未出现的字段
+会保留默认值：
+
+```go
+config := tlsreload.DefaultConfig()
+if err := json.Unmarshal(data, &config); err != nil {
+	return err
+}
+if !config.Enabled {
+	return nil
+}
+store, err := tlsreload.New(ctx, config)
 ```
 
 `Certificates` 中的顺序是候选证书的优先顺序。多个证书包含相同 SAN 时，仓库依次调用
@@ -100,11 +123,10 @@ func main() {
 本地来源通过文件系统事件触发定向重载。每张证书同时拥有独立的兜底轮询器，用于覆盖
 事件丢失、watcher 不可用或远端来源变化。
 
-- `PollInterval > 0`：兜底轮询间隔。
-- 未配置 `PollInterval`：默认 `5 * time.Minute`。
-- `RetryInterval > 0`：单张证书重载失败后的重试间隔。
-- 未配置 `RetryInterval`：默认 `2 * time.Second`。
-- `Options.PollJitterRatio`：成功轮询后的向下随机抖动比例，默认 `0.10`。
+- `PollInterval > 0`：兜底轮询间隔；设为 `0` 时关闭轮询。
+- `RetryInterval > 0`：单张证书重载失败后的重试间隔；设为 `0` 时等待下一个正常轮询周期。
+- `PollJitterRatio`：成功轮询后的向下随机抖动比例，范围为 `[0, 1)`；设为 `0` 时不抖动。
+- `DefaultConfig()` 默认使用 `5 * time.Minute`、`2 * time.Second` 和 `0.10`。
 
 首次创建 `Store` 时所有证书都必须成功加载。启动后的重载按证书独立提交：成功的证书立即
 生效，失败的证书保留旧版本。`ReloadAll` 可能因此返回聚合错误，同时仍成功更新其中一部分
@@ -142,7 +164,7 @@ for _, status := range store.Status() {
 - 本地路径：`/etc/ssl/fullchain.pem`
 - 文件 URI：`file:///etc/ssl/fullchain.pem`
 - HTTPS URL：`https://user:pass@example.com/fullchain.pem`
-- HTTP URL：`http://example.com/fullchain.pem`，需要 `Options.AllowInsecureHTTP`
+- HTTP URL：`http://example.com/fullchain.pem`，需要 `Config.AllowInsecureHTTP`
 - 1Password：`op://vault/item/field`
 - Vault：`vault://secret/data/prod/tls?field=fullchain`
 - Git：`git://repo-name/path/in/repo.pem?ref=main`
@@ -153,19 +175,16 @@ HTTP(S) URL 可以通过 URL userinfo 设置 Basic Auth，日志会隐藏密码�
 ## Adapters
 
 所有来源都通过 `Adapter` 读取。`file`、`http` 和 `https` adapters 默认注册；
-`op://`、`vault://`、`git://`、`s3://` 需要通过 `Options.Adapters` 显式注入。
+`op://`、`vault://`、`git://`、`s3://` 需要通过 `WithAdapters` 显式注入。
 
-如果设置 `Options.DisableDefaultAdapters`，调用方需要自行注册包括 file 和 HTTP 在内的全部
-来源。
+如果使用 `WithoutDefaultAdapters()`，调用方需要自行注册包括 file 和 HTTP 在内的全部来源。
 
 ### 1Password
 
 ```go
-options := tlsreload.Options{
-	Adapters: []tlsreload.Adapter{
-		op.New(op.Options{TokenEnv: op.DefaultTokenEnv}),
-	},
-}
+option := tlsreload.WithAdapters(
+	op.New(op.Options{TokenEnv: op.DefaultTokenEnv}),
+)
 ```
 
 `op.Adapter` 默认从 `OP_SERVICE_ACCOUNT_TOKEN` 读取 token。生产配置建议在
@@ -174,22 +193,21 @@ options := tlsreload.Options{
 ### Vault
 
 ```go
-config := tlsreload.Config{
-	DefaultCertificate: "prod",
-	Certificates: []tlsreload.CertificateSource{
-		{
-			ID:          "prod",
-			Certificate: "vault://secret/prod/tls?kv=v2&field=fullchain",
-			PrivateKey:  "vault://secret/prod/tls?kv=v2&field=privkey",
-		},
+config := tlsreload.DefaultConfig()
+config.DefaultCertificate = "prod"
+config.Certificates = []tlsreload.CertificateSource{
+	{
+		ID:          "prod",
+		Certificate: "vault://secret/prod/tls?kv=v2&field=fullchain",
+		PrivateKey:  "vault://secret/prod/tls?kv=v2&field=privkey",
 	},
 }
 
-options := tlsreload.Options{
-	Adapters: []tlsreload.Adapter{
-		vault.New(vault.Options{Address: "https://vault.example.com"}),
-	},
-}
+option := tlsreload.WithAdapters(
+	vault.New(vault.Options{Address: "https://vault.example.com"}),
+)
+
+store, err := tlsreload.New(ctx, config, option)
 ```
 
 Vault adapter 支持 raw logical path、KV v2 便捷路径、namespace、指定版本和注入已认证 client。
@@ -197,19 +215,17 @@ Vault adapter 支持 raw logical path、KV v2 便捷路径、namespace、指定�
 ### Git
 
 ```go
-options := tlsreload.Options{
-	Adapters: []tlsreload.Adapter{
-		git.New(git.Options{
-			CacheDir: "/var/cache/tlsreload/git",
-			Repositories: map[string]git.Repository{
-				"infra-certs": {
-					URL:        "git@github.com:example/infra-certs.git",
-					DefaultRef: "main",
-				},
+option := tlsreload.WithAdapters(
+	git.New(git.Options{
+		CacheDir: "/var/cache/tlsreload/git",
+		Repositories: map[string]git.Repository{
+			"infra-certs": {
+				URL:        "git@github.com:example/infra-certs.git",
+				DefaultRef: "main",
 			},
-		}),
-	},
-}
+		},
+	}),
+)
 ```
 
 证书位置可使用 `git://infra-certs/prod/fullchain.pem?ref=main`。生产环境建议使用 tag 或
@@ -218,11 +234,9 @@ commit SHA，确保内容可复现。
 ### S3
 
 ```go
-options := tlsreload.Options{
-	Adapters: []tlsreload.Adapter{
-		s3.New(s3.Options{Region: "us-east-1"}),
-	},
-}
+option := tlsreload.WithAdapters(
+	s3.New(s3.Options{Region: "us-east-1"}),
+)
 ```
 
 S3-compatible 服务可另外配置 endpoint、path-style 和静态凭据。
@@ -237,19 +251,13 @@ type CertificateSource struct {
 }
 
 type Config struct {
+	Enabled            bool
 	Certificates       []CertificateSource
 	DefaultCertificate string
 	PollInterval       time.Duration
 	RetryInterval      time.Duration
-}
-
-type Options struct {
-	PollJitterRatio        float64
-	Logger                 *slog.Logger
-	AllowInsecureHTTP      bool
-	HTTPClient             *http.Client
-	Adapters               []Adapter
-	DisableDefaultAdapters bool
+	PollJitterRatio    float64
+	AllowInsecureHTTP  bool
 }
 
 type Adapter interface {
@@ -265,10 +273,18 @@ type Watcher interface {
 主要方法：
 
 ```go
-store, err := tlsreload.New(ctx, config, options)
+config := tlsreload.DefaultConfig()
+store, err := tlsreload.New(ctx, config,
+	tlsreload.WithLogger(logger),
+	tlsreload.WithHTTPClient(httpClient),
+	tlsreload.WithAdapters(adapters...),
+)
 certificate, err := store.GetCertificate(clientHello)
 err = store.Reload(ctx, "certificate-id")
 err = store.ReloadAll(ctx)
 statuses := store.Status()
 err = store.Close()
 ```
+
+`WithLogger`、`WithHTTPClient`、`WithAdapters` 和 `WithoutDefaultAdapters` 只注入不能可靠落盘的
+运行时对象。多个 Option 按传入顺序应用。

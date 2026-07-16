@@ -23,25 +23,17 @@ func TestOnePasswordServiceAccountIntegration(t *testing.T) {
 	tests := []struct {
 		name    string
 		envName string
-		options tlsreload.Options
+		option  tlsreload.Option
 	}{
 		{
 			name:    "custom token env",
 			envName: "OP_TOKEN",
-			options: tlsreload.Options{
-				Adapters: []tlsreload.Adapter{
-					op.New(op.Options{TokenEnv: "OP_TOKEN"}),
-				},
-			},
+			option:  tlsreload.WithAdapters(op.New(op.Options{TokenEnv: "OP_TOKEN"})),
 		},
 		{
 			name:    "default token env",
 			envName: op.DefaultTokenEnv,
-			options: tlsreload.Options{
-				Adapters: []tlsreload.Adapter{
-					op.New(op.Options{}),
-				},
-			},
+			option:  tlsreload.WithAdapters(op.New(op.Options{})),
 		},
 	}
 
@@ -60,7 +52,7 @@ func TestOnePasswordServiceAccountIntegration(t *testing.T) {
 						PrivateKey:  onePasswordIntegrationKey,
 					},
 				},
-			}, test.options)
+			}, test.option)
 			if err != nil {
 				t.Fatalf("new store: %v", err)
 			}

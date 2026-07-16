@@ -32,22 +32,23 @@ func ExampleStore() {
 		return
 	}
 
-	store, err := New(context.Background(), Config{
-		DefaultCertificate: "main",
-		Certificates: []CertificateSource{
-			{ID: "main", Certificate: certFile, PrivateKey: keyFile},
-		},
-	}, Options{})
+	config := DefaultConfig()
+	config.Enabled = true
+	config.DefaultCertificate = "main"
+	config.Certificates = []CertificateSource{
+		{ID: "main", Certificate: certFile, PrivateKey: keyFile},
+	}
+	store, err := New(context.Background(), config)
 	if err != nil {
 		return
 	}
 	defer func() { _ = store.Close() }()
 
-	config := &tls.Config{
+	tlsConfig := &tls.Config{
 		MinVersion:     tls.VersionTLS13,
 		GetCertificate: store.GetCertificate,
 	}
-	fmt.Println(config.GetCertificate != nil && config.MinVersion == tls.VersionTLS13)
+	fmt.Println(tlsConfig.GetCertificate != nil && tlsConfig.MinVersion == tls.VersionTLS13)
 
 	// Output:
 	// true

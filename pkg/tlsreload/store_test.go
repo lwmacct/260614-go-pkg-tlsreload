@@ -1,8 +1,13 @@
 package tlsreload
 
 import (
+	"context"
+	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,11 +15,10 @@ import (
 )
 
 func TestConfigValidate(t *testing.T) {
-	valid := Config{
-		DefaultCertificate: "default",
-		Certificates: []CertificateSource{
-			{ID: "default", Certificate: "cert.pem", PrivateKey: "key.pem"},
-		},
+	valid := DefaultConfig()
+	valid.DefaultCertificate = "default"
+	valid.Certificates = []CertificateSource{
+		{ID: "default", Certificate: "cert.pem", PrivateKey: "key.pem"},
 	}
 	tests := []struct {
 		name    string
@@ -85,6 +89,20 @@ func TestConfigValidate(t *testing.T) {
 			},
 			wantErr: "retry interval",
 		},
+		{
+			name: "negative poll jitter",
+			mutate: func(config *Config) {
+				config.PollJitterRatio = -0.1
+			},
+			wantErr: "poll jitter ratio",
+		},
+		{
+			name: "poll jitter at upper bound",
+			mutate: func(config *Config) {
+				config.PollJitterRatio = 1
+			},
+			wantErr: "poll jitter ratio",
+		},
 	}
 
 	for _, test := range tests {
@@ -104,7 +122,50 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
-func TestNewUsesDefaultsAndNormalizesSources(t *testing.T) {
+func TestDefaultConfigAndJSONOverrides(t *testing.T) {
+	config := DefaultConfig()
+	require.False(t, config.Enabled)
+	require.Equal(t, defaultPollInterval, config.PollInterval)
+	require.Equal(t, defaultRetryInterval, config.RetryInterval)
+	require.InDelta(t, defaultPollJitter, config.PollJitterRatio, 0)
+
+	payload := []byte(`{
+		"enabled": true,
+		"default-certificate": "main",
+		"poll-interval": 1000000000,
+		"certificates": [{
+			"id": "main",
+			"certificate": "cert.pem",
+			"private-key": "key.pem"
+		}]
+	}`)
+	require.NoError(t, json.Unmarshal(payload, &config))
+	require.NoError(t, config.Validate())
+	require.True(t, config.Enabled)
+	require.Equal(t, time.Second, config.PollInterval)
+	require.Equal(t, defaultRetryInterval, config.RetryInterval)
+	require.InDelta(t, defaultPollJitter, config.PollJitterRatio, 0)
+}
+
+func TestConfigStructTagsOnlyExposeJSONAndDescription(t *testing.T) {
+	for _, structure := range []reflect.Type{
+		reflect.TypeFor[CertificateSource](),
+		reflect.TypeFor[Config](),
+	} {
+		for field := range structure.Fields() {
+			jsonTag := field.Tag.Get("json")
+			require.NotEmpty(t, jsonTag, "%s.%s is missing json tag", structure.Name(), field.Name)
+			require.NotContains(t, strings.Split(jsonTag, ",")[0], "_", "%s.%s must use a kebab-case JSON key", structure.Name(), field.Name)
+			require.NotEmpty(t, field.Tag.Get("desc"), "%s.%s is missing desc tag", structure.Name(), field.Name)
+			forbiddenTags := []string{"yaml:", "toml:", "mapstructure:"}
+			for _, forbidden := range forbiddenTags {
+				require.NotContains(t, string(field.Tag), forbidden, "%s.%s contains forbidden tag", structure.Name(), field.Name)
+			}
+		}
+	}
+}
+
+func TestNewUsesDefaultConfigAndNormalizesSources(t *testing.T) {
 	disableFSWatcher(t)
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "fullchain.pem")
@@ -113,16 +174,16 @@ func TestNewUsesDefaultsAndNormalizesSources(t *testing.T) {
 	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
 	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
 
-	store, err := New(t.Context(), Config{
-		DefaultCertificate: " default ",
-		Certificates: []CertificateSource{
-			{
-				ID:          " default ",
-				Certificate: " " + certFile + " ",
-				PrivateKey:  " " + keyFile + " ",
-			},
+	config := DefaultConfig()
+	config.DefaultCertificate = " default "
+	config.Certificates = []CertificateSource{
+		{
+			ID:          " default ",
+			Certificate: " " + certFile + " ",
+			PrivateKey:  " " + keyFile + " ",
 		},
-	}, Options{})
+	}
+	store, err := New(t.Context(), config)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
@@ -132,6 +193,9 @@ func TestNewUsesDefaultsAndNormalizesSources(t *testing.T) {
 	require.Equal(t, certFile, store.entries["default"].source.Certificate)
 	require.Equal(t, keyFile, store.entries["default"].source.PrivateKey)
 	require.NotEmpty(t, store.Status()[0].Version)
+
+	config.Certificates[0].Certificate = "changed.pem"
+	require.Equal(t, certFile, store.entries["default"].source.Certificate)
 }
 
 func TestNewRequiresEveryCertificateToLoad(t *testing.T) {
@@ -144,7 +208,7 @@ func TestNewRequiresEveryCertificateToLoad(t *testing.T) {
 			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
 			{ID: "missing", Certificate: "missing-cert.pem", PrivateKey: "missing-key.pem"},
 		},
-	}, Options{})
+	})
 	require.ErrorContains(t, err, `load tls certificate "missing"`)
 }
 
@@ -159,7 +223,7 @@ func TestNewRejectsNonDefaultCertificateWithoutDNSSANs(t *testing.T) {
 			{ID: "default", Certificate: defaultCert, PrivateKey: defaultKey},
 			{ID: "legacy", Certificate: legacyCert, PrivateKey: legacyKey},
 		},
-	}, Options{})
+	})
 	require.ErrorContains(t, err, `certificate "legacy" has no DNS subject alternative names`)
 }
 
@@ -171,21 +235,57 @@ func TestNewCanDisableDefaultAdapters(t *testing.T) {
 		Certificates: []CertificateSource{
 			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
 		},
-	}, Options{DisableDefaultAdapters: true})
+	}, WithoutDefaultAdapters())
 	require.ErrorContains(t, err, `unsupported tls material scheme ""`)
+}
+
+func TestNewRejectsTypedNilAdapter(t *testing.T) {
+	var adapter *nilAdapter
+	_, err := New(t.Context(), Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: "cert.pem", PrivateKey: "key.pem"},
+		},
+	}, WithAdapters(adapter), WithoutDefaultAdapters())
+	require.ErrorContains(t, err, "tls adapter must not be nil")
 }
 
 func TestNewRejectsInvalidPollJitter(t *testing.T) {
 	certFile, keyFile := writeTLSFiles(t, "default", []string{"default.example.com"})
 	for _, value := range []float64{-0.1, 1} {
-		_, err := New(t.Context(), Config{
+		config := Config{
 			DefaultCertificate: "default",
+			PollJitterRatio:    value,
 			Certificates: []CertificateSource{
 				{ID: "default", Certificate: certFile, PrivateKey: keyFile},
 			},
-		}, Options{PollJitterRatio: value})
+		}
+		_, err := New(t.Context(), config)
 		require.Error(t, err)
 	}
+}
+
+func TestNewIgnoresEnabledAndAppliesOptionsInOrder(t *testing.T) {
+	disableFSWatcher(t)
+	certFile, keyFile := writeTLSFiles(t, "default", []string{"default.example.com"})
+	config := Config{
+		Enabled:            false,
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
+		},
+	}
+	first := slog.New(slog.DiscardHandler)
+	second := slog.New(slog.DiscardHandler)
+	store, err := New(t.Context(), config, WithLogger(first), WithLogger(second))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.Same(t, second, store.logger)
+}
+
+func TestNewRejectsNilOption(t *testing.T) {
+	_, err := New(t.Context(), Config{}, nil)
+	require.ErrorContains(t, err, "tls option 0 is nil")
 }
 
 func TestJitteredPollInterval(t *testing.T) {
@@ -199,3 +299,9 @@ func TestJitteredPollInterval(t *testing.T) {
 		require.LessOrEqual(t, interval, 5*time.Minute)
 	}
 }
+
+type nilAdapter struct{}
+
+func (*nilAdapter) Schemes() []string { return nil }
+
+func (*nilAdapter) Read(context.Context, string) ([]byte, error) { return nil, nil }
