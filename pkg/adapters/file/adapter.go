@@ -3,10 +3,11 @@ package file
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
+
+	locationpkg "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/location"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 )
 
 // Adapter reads certificate material from local paths and file:// URIs.
@@ -29,7 +30,13 @@ func (Adapter) Read(ctx context.Context, location string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid file uri %q", location)
 	}
 	// #nosec G304 -- certificate paths are provided by the embedding application configuration.
-	return os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+
+	return material.ReadAll(file, "file")
 }
 
 func (Adapter) WatchPaths(location string) ([]string, error) {
@@ -41,7 +48,10 @@ func (Adapter) WatchPaths(location string) ([]string, error) {
 }
 
 func localPath(location string) (string, bool) {
-	parsed, scheme := parseLocation(location)
+	parsed, scheme, err := locationpkg.Parse(location)
+	if err != nil {
+		return "", false
+	}
 	switch scheme {
 	case "":
 		return location, true
@@ -53,12 +63,4 @@ func localPath(location string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func parseLocation(location string) (*url.URL, string) {
-	parsed, err := url.Parse(location)
-	if err != nil {
-		return &url.URL{}, ""
-	}
-	return parsed, strings.ToLower(parsed.Scheme)
 }

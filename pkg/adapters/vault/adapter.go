@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
-	"path"
 	"strings"
 	"sync"
 
 	vaultapi "github.com/hashicorp/vault/api"
+	locationpkg "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/location"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
 )
 
@@ -36,6 +36,16 @@ type Adapter struct {
 	reader Reader
 }
 
+// Options configures the Vault adapter.
+//
+// Configuration precedence:
+//   - Reader, when set, is used directly.
+//   - Otherwise Client.Logical() is used when Client is set.
+//   - Otherwise a client is built from Config (or Vault defaults) with Address override.
+//   - Token takes precedence over TokenEnv; TokenEnv defaults to VAULT_TOKEN.
+//   - Namespace applies only when the adapter builds the client.
+//
+// A caller-provided Config is cloned before use, so the adapter never mutates it.
 type Options struct {
 	Reader    Reader
 	Client    *vaultapi.Client
@@ -110,6 +120,9 @@ func (a *Adapter) Read(ctx context.Context, location string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read vault secret %q field %q: %w", parsed.logicalPath, parsed.field, err)
 	}
+	if err := material.Validate(body, "vault"); err != nil {
+		return nil, err
+	}
 	return body, nil
 }
 
@@ -134,7 +147,7 @@ func (a *Adapter) vaultReader() (Reader, error) {
 			return nil, fmt.Errorf("load default vault config: %w", cfg.Error)
 		}
 	} else {
-		cfg = a.Config
+		cfg = cloneConfig(cfg)
 	}
 	if a.Address != "" {
 		cfg.Address = a.Address
@@ -146,10 +159,14 @@ func (a *Adapter) vaultReader() (Reader, error) {
 	}
 	if a.Token != "" {
 		client.SetToken(a.Token)
-	} else if a.TokenEnv != "" {
-		token := os.Getenv(a.TokenEnv)
+	} else {
+		tokenEnv := a.TokenEnv
+		if tokenEnv == "" {
+			tokenEnv = DefaultTokenEnv
+		}
+		token := os.Getenv(tokenEnv)
 		if token == "" {
-			return nil, fmt.Errorf("vault token environment variable %s is empty", a.TokenEnv)
+			return nil, fmt.Errorf("vault token environment variable %s is empty", tokenEnv)
 		}
 		client.SetToken(token)
 	}
@@ -161,6 +178,37 @@ func (a *Adapter) vaultReader() (Reader, error) {
 	return a.reader, nil
 }
 
+// cloneConfig copies the exported configuration fields so Vault's client can
+// mutate its own copy without changing the caller's Config or HTTP client.
+func cloneConfig(config *vaultapi.Config) *vaultapi.Config {
+	cloned := &vaultapi.Config{
+		Address:          config.Address,
+		AgentAddress:     config.AgentAddress,
+		MinRetryWait:     config.MinRetryWait,
+		MaxRetryWait:     config.MaxRetryWait,
+		MaxRetries:       config.MaxRetries,
+		Timeout:          config.Timeout,
+		Error:            config.Error,
+		Backoff:          config.Backoff,
+		CheckRetry:       config.CheckRetry,
+		Logger:           config.Logger,
+		Limiter:          config.Limiter,
+		OutputCurlString: config.OutputCurlString,
+		OutputPolicy:     config.OutputPolicy,
+		SRVLookup:        config.SRVLookup,
+		CloneHeaders:     config.CloneHeaders,
+		CloneToken:       config.CloneToken,
+		CloneTLSConfig:   config.CloneTLSConfig,
+		ReadYourWrites:   config.ReadYourWrites,
+		DisableRedirects: config.DisableRedirects,
+	}
+	if config.HttpClient != nil {
+		httpClient := *config.HttpClient
+		cloned.HttpClient = &httpClient
+	}
+	return cloned
+}
+
 type parsedLocation struct {
 	logicalPath string
 	field       string
@@ -169,15 +217,15 @@ type parsedLocation struct {
 }
 
 func parseLocation(location string) (parsedLocation, error) {
-	parsed, err := url.Parse(location)
+	parsed, scheme, err := locationpkg.Parse(location)
 	if err != nil {
 		return parsedLocation{}, fmt.Errorf("parse vault location: %w", err)
 	}
-	if strings.ToLower(parsed.Scheme) != "vault" {
+	if scheme != "vault" {
 		return parsedLocation{}, errors.New("vault location scheme must be vault")
 	}
-	if parsed.User != nil {
-		return parsedLocation{}, errors.New("vault location userinfo is not supported")
+	if err := locationpkg.RejectUserinfo(parsed); err != nil {
+		return parsedLocation{}, fmt.Errorf("vault location %w", err)
 	}
 	if parsed.Host == "" {
 		return parsedLocation{}, errors.New("vault location mount or path is required")
@@ -205,7 +253,7 @@ func parseLocation(location string) (parsedLocation, error) {
 		return parsedLocation{}, fmt.Errorf("vault location kv value %q is not supported", kvVersion)
 	}
 
-	secretPath, err := cleanSecretPath(parsed.EscapedPath())
+	secretPath, err := locationpkg.CleanRelativePath(parsed.EscapedPath(), "vault location secret path")
 	if err != nil {
 		return parsedLocation{}, err
 	}
@@ -220,28 +268,6 @@ func parseLocation(location string) (parsedLocation, error) {
 		kvVersion:   kvVersion,
 		version:     strings.TrimSpace(query.Get("version")),
 	}, nil
-}
-
-func cleanSecretPath(value string) (string, error) {
-	escaped := strings.Trim(value, "/")
-	if escaped == "" {
-		return "", errors.New("vault location secret path is required")
-	}
-	unescaped, err := url.PathUnescape(escaped)
-	if err != nil {
-		return "", fmt.Errorf("parse vault secret path: %w", err)
-	}
-	for segment := range strings.SplitSeq(unescaped, "/") {
-		switch segment {
-		case "", ".", "..":
-			return "", fmt.Errorf("vault location secret path %q is not safe", value)
-		}
-	}
-	cleaned := path.Clean(unescaped)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", fmt.Errorf("vault location secret path %q is not safe", value)
-	}
-	return cleaned, nil
 }
 
 func materialBytes(value any) ([]byte, error) {

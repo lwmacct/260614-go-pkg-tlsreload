@@ -125,6 +125,7 @@ store, err := tlsreload.New(ctx, config)
 
 - `PollInterval > 0`：兜底轮询间隔；设为 `0` 时关闭轮询。
 - `RetryInterval > 0`：单张证书重载失败后的重试间隔；设为 `0` 时等待下一个正常轮询周期。
+- `ReloadTimeout > 0`：单次证书加载的超时时间，默认 `30 * time.Second`；设为 `0` 时不限制。
 - `PollJitterRatio`：成功轮询后的向下随机抖动比例，范围为 `[0, 1)`；设为 `0` 时不抖动。
 - `DefaultConfig()` 默认使用 `5 * time.Minute`、`2 * time.Second` 和 `0.10`。
 
@@ -167,17 +168,20 @@ for _, status := range store.Status() {
 - HTTP URL：`http://example.com/fullchain.pem`，需要 `Config.AllowInsecureHTTP`
 - 1Password：`op://vault/item/field`
 - Vault：`vault://secret/data/prod/tls?field=fullchain`
-- Git：`git://repo-name/path/in/repo.pem?ref=main`
 - S3：`s3://bucket-name/path/in/bucket.pem?versionId=...`
+- 命令输出：`exec:///usr/bin/command?arg=...`
+- Kubernetes Secret：`k8s://namespace/secret-name/field`
 
 HTTP(S) URL 可以通过 URL userinfo 设置 Basic Auth，日志会隐藏密码。
 
 ## Adapters
 
-所有来源都通过 `Adapter` 读取。`file`、`http` 和 `https` adapters 默认注册；
-`op://`、`vault://`、`git://`、`s3://` 需要通过 `WithAdapters` 显式注入。
+所有来源都通过 `Adapter` 读取。`file`、`http`/`https`、`exec` 和 `k8s` 是零外部依赖的默认
+adapter；`op://`、`vault://`、`s3://` 需要通过 `WithAdapters` 显式注入。
 
-如果使用 `WithoutDefaultAdapters()`，调用方需要自行注册包括 file 和 HTTP 在内的全部来源。
+通过 `WithAdapters` 提供的 adapter 如果声明了与默认 adapter 相同的 scheme，会替换整个默认 adapter；
+需要保留该默认 adapter 的其他 scheme 时，请在新 adapter 中一并声明。
+如果使用 `WithoutDefaultAdapters()`，调用方需要自行注册包括 file、HTTP、exec 和 k8s 在内的全部来源。
 
 ### 1Password
 
@@ -212,25 +216,6 @@ store, err := tlsreload.New(ctx, config, option)
 
 Vault adapter 支持 raw logical path、KV v2 便捷路径、namespace、指定版本和注入已认证 client。
 
-### Git
-
-```go
-option := tlsreload.WithAdapters(
-	git.New(git.Options{
-		CacheDir: "/var/cache/tlsreload/git",
-		Repositories: map[string]git.Repository{
-			"infra-certs": {
-				URL:        "git@github.com:example/infra-certs.git",
-				DefaultRef: "main",
-			},
-		},
-	}),
-)
-```
-
-证书位置可使用 `git://infra-certs/prod/fullchain.pem?ref=main`。生产环境建议使用 tag 或
-commit SHA，确保内容可复现。
-
 ### S3
 
 ```go
@@ -240,6 +225,38 @@ option := tlsreload.WithAdapters(
 ```
 
 S3-compatible 服务可另外配置 endpoint、path-style 和静态凭据。
+
+### exec
+
+`exec://` 默认已注册。需要自定义超时或环境变量时，用 `WithAdapters` 覆盖默认实现：
+
+```go
+option := tlsreload.WithAdapters(
+	exec.New(exec.Options{Timeout: 10 * time.Second}),
+)
+```
+
+命令路径必须是绝对路径，不经过 shell；重复的 `arg` 参数按顺序传递。例如：
+
+```text
+exec:///usr/bin/kubectl?arg=get&arg=secret&arg=-n&arg=certs&arg=web-tls&arg=-o&arg=jsonpath={.data.tls\.crt}
+```
+
+命令来自应用配置，权限等同于运行 tlsreload 的进程本身。
+
+### Kubernetes
+
+`k8s://` 默认已注册。需要自定义 API server、token 或 CA 时，用 `WithAdapters` 覆盖默认实现：
+
+```go
+option := tlsreload.WithAdapters(
+	k8s.New(k8s.Options{}),
+)
+```
+
+`k8s://namespace/secret-name/field` 使用 ServiceAccount token 和 CA 访问 API server。默认读取
+`/var/run/secrets/kubernetes.io/serviceaccount/` 下的 token 和 `ca.crt`，并从
+`KUBERNETES_SERVICE_HOST`/`KUBERNETES_SERVICE_PORT` 发现 API server。
 
 ## API
 
@@ -256,6 +273,7 @@ type Config struct {
 	DefaultCertificate string
 	PollInterval       time.Duration
 	RetryInterval      time.Duration
+	ReloadTimeout      time.Duration
 	PollJitterRatio    float64
 	AllowInsecureHTTP  bool
 }

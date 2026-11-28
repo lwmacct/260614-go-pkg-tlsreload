@@ -40,8 +40,10 @@ func WithHTTPClient(client *http.Client) Option {
 	})
 }
 
-// WithAdapters replaces the additional material adapters. The slice is
-// cloned; adapter implementations remain owned by the caller.
+// WithAdapters supplies additional material adapters. If an adapter claims a
+// scheme handled by a built-in default, the entire default adapter is replaced,
+// so the provided adapter must also claim every other scheme it needs to keep.
+// The slice is cloned; adapter implementations remain owned by the caller.
 func WithAdapters(adapters ...Adapter) Option {
 	configured := append([]Adapter(nil), adapters...)
 	return optionFunc(func(options *storeOptions) error {
@@ -50,8 +52,9 @@ func WithAdapters(adapters ...Adapter) Option {
 	})
 }
 
-// WithoutDefaultAdapters disables the built-in file, HTTP, and HTTPS
-// adapters. Callers must provide every required adapter with WithAdapters.
+// WithoutDefaultAdapters disables the built-in file, HTTP(S), exec, and
+// Kubernetes adapters. Callers must provide every required adapter with
+// WithAdapters.
 func WithoutDefaultAdapters() Option {
 	return optionFunc(func(options *storeOptions) error {
 		options.disableDefaultAdapters = true

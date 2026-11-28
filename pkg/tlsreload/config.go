@@ -24,9 +24,10 @@ type Config struct {
 	Enabled            bool                `json:"enabled"             desc:"是否在调用方中启用 TLS 证书热重载"`
 	Certificates       []CertificateSource `json:"certificates"        desc:"TLS 证书来源列表"`
 	DefaultCertificate string              `json:"default-certificate" desc:"未匹配 SNI 时使用的证书 ID"`
-	PollInterval       time.Duration       `json:"poll-interval"        desc:"证书来源兜底轮询间隔"`
+	PollInterval       time.Duration       `json:"poll-interval"        desc:"证书来源兜底轮询间隔, 0 表示关闭轮询"`
 	RetryInterval      time.Duration       `json:"retry-interval"       desc:"证书重载失败后的重试间隔"`
 	PollJitterRatio    float64             `json:"poll-jitter-ratio"    desc:"成功轮询后的向下随机抖动比例"`
+	ReloadTimeout      time.Duration       `json:"reload-timeout"       desc:"单次证书加载的超时时间, 0 表示不限制"`
 	AllowInsecureHTTP  bool                `json:"allow-insecure-http"  desc:"允许通过明文 HTTP 读取证书材料"`
 }
 
@@ -37,6 +38,7 @@ func DefaultConfig() Config {
 		PollInterval:    defaultPollInterval,
 		RetryInterval:   defaultRetryInterval,
 		PollJitterRatio: defaultPollJitter,
+		ReloadTimeout:   defaultReloadTimeout,
 	}
 }
 
@@ -56,6 +58,9 @@ func (c Config) Validate() error {
 	}
 	if c.PollJitterRatio < 0 || c.PollJitterRatio >= 1 {
 		return errors.New("tls poll jitter ratio must be >= 0 and < 1")
+	}
+	if c.ReloadTimeout < 0 {
+		return errors.New("tls reload timeout must not be negative")
 	}
 
 	defaultID := strings.TrimSpace(c.DefaultCertificate)

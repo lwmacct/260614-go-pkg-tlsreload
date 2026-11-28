@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -14,6 +13,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	locationpkg "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/location"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/tlsreload"
 )
 
@@ -38,6 +39,13 @@ type Adapter struct {
 	client Client
 }
 
+// Options configures the S3 adapter.
+//
+// Configuration precedence:
+//   - Client, when set, is used as-is and no AWS config is loaded.
+//   - Otherwise Config is used when set, or the default config with LoadOptions.
+//   - Region, Endpoint, and Credentials override the resulting aws.Config.
+//   - UsePathStyle, ExpectedBucketOwner, and RequesterPays apply to requests.
 type Options struct {
 	Client              Client
 	Config              *aws.Config
@@ -115,7 +123,7 @@ func (a *Adapter) Read(ctx context.Context, location string) ([]byte, error) {
 	}
 	defer func() { _ = output.Body.Close() }()
 
-	body, err := io.ReadAll(output.Body)
+	body, err := material.ReadAll(output.Body, "s3")
 	if err != nil {
 		return nil, fmt.Errorf("read s3 object %q/%q: %w", parsed.bucket, parsed.key, err)
 	}
@@ -180,15 +188,15 @@ type parsedLocation struct {
 }
 
 func parseLocation(location string) (parsedLocation, error) {
-	parsed, err := url.Parse(location)
+	parsed, scheme, err := locationpkg.Parse(location)
 	if err != nil {
 		return parsedLocation{}, fmt.Errorf("parse s3 location: %w", err)
 	}
-	if strings.ToLower(parsed.Scheme) != "s3" {
+	if scheme != "s3" {
 		return parsedLocation{}, errors.New("s3 location scheme must be s3")
 	}
-	if parsed.User != nil {
-		return parsedLocation{}, errors.New("s3 location userinfo is not supported")
+	if err := locationpkg.RejectUserinfo(parsed); err != nil {
+		return parsedLocation{}, fmt.Errorf("s3 location %w", err)
 	}
 	if parsed.Host == "" {
 		return parsedLocation{}, errors.New("s3 location bucket is required")

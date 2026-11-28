@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 	"github.com/stretchr/testify/require"
 )
 
@@ -128,6 +130,7 @@ func TestDefaultConfigAndJSONOverrides(t *testing.T) {
 	require.Equal(t, defaultPollInterval, config.PollInterval)
 	require.Equal(t, defaultRetryInterval, config.RetryInterval)
 	require.InDelta(t, defaultPollJitter, config.PollJitterRatio, 0)
+	require.Equal(t, defaultReloadTimeout, config.ReloadTimeout)
 
 	payload := []byte(`{
 		"enabled": true,
@@ -145,6 +148,7 @@ func TestDefaultConfigAndJSONOverrides(t *testing.T) {
 	require.Equal(t, time.Second, config.PollInterval)
 	require.Equal(t, defaultRetryInterval, config.RetryInterval)
 	require.InDelta(t, defaultPollJitter, config.PollJitterRatio, 0)
+	require.Equal(t, defaultReloadTimeout, config.ReloadTimeout)
 }
 
 func TestConfigStructTagsOnlyExposeJSONAndDescription(t *testing.T) {
@@ -239,6 +243,36 @@ func TestNewCanDisableDefaultAdapters(t *testing.T) {
 	require.ErrorContains(t, err, `unsupported tls material scheme ""`)
 }
 
+func TestEffectiveAdaptersIncludesZeroDependencyDefaults(t *testing.T) {
+	adapters := effectiveAdapters(Config{}, storeOptions{})
+	schemes := make(map[string]struct{})
+	for _, adapter := range adapters {
+		for _, scheme := range adapter.Schemes() {
+			schemes[scheme] = struct{}{}
+		}
+	}
+	for _, scheme := range []string{"", "file", "http", "https", "exec", "k8s"} {
+		_, ok := schemes[scheme]
+		require.True(t, ok, "missing default scheme %q", scheme)
+	}
+}
+
+func TestEffectiveAdaptersLetsProvidedAdapterOverrideDefault(t *testing.T) {
+	user := schemeAdapter{schemes: []string{"exec"}}
+	adapters := effectiveAdapters(Config{}, storeOptions{adapters: []Adapter{user}})
+	counts := make(map[string]int)
+	for _, adapter := range adapters {
+		for _, scheme := range adapter.Schemes() {
+			counts[scheme]++
+		}
+	}
+	require.Equal(t, 1, counts["exec"])
+	require.Equal(t, 1, counts["k8s"])
+	require.Equal(t, 1, counts["file"])
+	require.Equal(t, 1, counts["http"])
+	require.Equal(t, 1, counts["https"])
+}
+
 func TestNewRejectsTypedNilAdapter(t *testing.T) {
 	var adapter *nilAdapter
 	_, err := New(t.Context(), Config{
@@ -265,6 +299,56 @@ func TestNewRejectsInvalidPollJitter(t *testing.T) {
 	}
 }
 
+func TestNewRejectsNegativeReloadTimeout(t *testing.T) {
+	certFile, keyFile := writeTLSFiles(t, "default", []string{"default.example.com"})
+	config := Config{
+		DefaultCertificate: "default",
+		ReloadTimeout:      -time.Second,
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: certFile, PrivateKey: keyFile},
+		},
+	}
+
+	_, err := New(t.Context(), config)
+	require.ErrorContains(t, err, "reload timeout must not be negative")
+}
+
+func TestNewAppliesReloadTimeout(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTLSPair(t, "default", "default.example.com")
+	adapter := &timeoutAdapter{certPEM: certPEM, keyPEM: keyPEM, delay: time.Second}
+	adapter.slow.Store(true)
+	config := Config{
+		DefaultCertificate: "default",
+		ReloadTimeout:      20 * time.Millisecond,
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: "timeout://cert", PrivateKey: "timeout://key"},
+		},
+	}
+
+	_, err := New(t.Context(), config, WithoutDefaultAdapters(), WithAdapters(adapter))
+	require.ErrorContains(t, err, "context deadline exceeded")
+}
+
+func TestReloadAppliesReloadTimeout(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTLSPair(t, "default", "default.example.com")
+	adapter := &timeoutAdapter{certPEM: certPEM, keyPEM: keyPEM, delay: time.Second}
+	config := Config{
+		DefaultCertificate: "default",
+		ReloadTimeout:      20 * time.Millisecond,
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: "timeout://cert", PrivateKey: "timeout://key"},
+		},
+	}
+	store, err := New(t.Context(), config, WithoutDefaultAdapters(), WithAdapters(adapter))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	adapter.slow.Store(true)
+	err = store.Reload(t.Context())
+	require.ErrorContains(t, err, "context deadline exceeded")
+	require.Equal(t, tlsMaterialVersion(certPEM, keyPEM), store.Status()[0].Version)
+}
+
 func TestNewIgnoresEnabledAndAppliesOptionsInOrder(t *testing.T) {
 	disableFSWatcher(t)
 	certFile, keyFile := writeTLSFiles(t, "default", []string{"default.example.com"})
@@ -288,6 +372,16 @@ func TestNewRejectsNilOption(t *testing.T) {
 	require.ErrorContains(t, err, "tls option 0 is nil")
 }
 
+func TestNewRejectsOversizedAdapterMaterial(t *testing.T) {
+	_, err := New(t.Context(), Config{
+		DefaultCertificate: "default",
+		Certificates: []CertificateSource{
+			{ID: "default", Certificate: "oversized://cert", PrivateKey: "oversized://key"},
+		},
+	}, WithoutDefaultAdapters(), WithAdapters(oversizedAdapter{}))
+	require.ErrorContains(t, err, "oversized tls material source exceeds")
+}
+
 func TestJitteredPollInterval(t *testing.T) {
 	store := &Store{
 		pollInterval:    5 * time.Minute,
@@ -305,3 +399,42 @@ type nilAdapter struct{}
 func (*nilAdapter) Schemes() []string { return nil }
 
 func (*nilAdapter) Read(context.Context, string) ([]byte, error) { return nil, nil }
+
+type oversizedAdapter struct{}
+
+func (oversizedAdapter) Schemes() []string { return []string{"oversized"} }
+
+func (oversizedAdapter) Read(context.Context, string) ([]byte, error) {
+	return make([]byte, material.MaxBytes+1), nil
+}
+
+type schemeAdapter struct {
+	schemes []string
+}
+
+func (a schemeAdapter) Schemes() []string { return a.schemes }
+
+func (schemeAdapter) Read(context.Context, string) ([]byte, error) { return nil, nil }
+
+type timeoutAdapter struct {
+	certPEM []byte
+	keyPEM  []byte
+	delay   time.Duration
+	slow    atomic.Bool
+}
+
+func (a *timeoutAdapter) Schemes() []string { return []string{"timeout"} }
+
+func (a *timeoutAdapter) Read(ctx context.Context, location string) ([]byte, error) {
+	if a.slow.Load() {
+		select {
+		case <-time.After(a.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if strings.HasSuffix(location, "key") {
+		return a.keyPEM, nil
+	}
+	return a.certPEM, nil
+}

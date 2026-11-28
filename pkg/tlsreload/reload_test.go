@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,43 @@ func TestStoreSelectsCertificatesBySNI(t *testing.T) {
 	defaultCertPEM := mustReadTestFile(t, defaultCert)
 	defaultKeyPEM := mustReadTestFile(t, defaultKey)
 	require.Equal(t, mustParseKeyPair(t, defaultCertPEM, defaultKeyPEM).Certificate[0], selected.Certificate[0])
+}
+
+func TestNormalizeServerNameTrimsTrailingDots(t *testing.T) {
+	require.Equal(t, "example.com", normalizeServerName(" Example.COM... "))
+	require.Equal(t, "example.com", normalizeServerName("example.com."))
+}
+
+func TestWildcardServerNameRejectsWildcardInput(t *testing.T) {
+	require.Empty(t, wildcardServerName("*.example.com"))
+	require.Empty(t, wildcardServerName("a.*"))
+	require.Equal(t, "*.example.com", wildcardServerName("a.example.com"))
+}
+
+func FuzzServerNameHelpers(f *testing.F) {
+	f.Add("Example.COM.")
+	f.Add("*.Example.com")
+	f.Add("")
+	f.Add("a.b.example.com")
+	f.Add(" . ")
+	f.Fuzz(func(t *testing.T, value string) {
+		normalized := normalizeServerName(value)
+		if normalized != strings.ToLower(normalized) {
+			t.Fatalf("normalized server name %q is not lowercase", normalized)
+		}
+		if strings.HasSuffix(normalized, ".") {
+			t.Fatalf("normalized server name %q keeps a trailing dot", normalized)
+		}
+
+		wildcard := wildcardServerName(normalized)
+		if wildcard == "" {
+			return
+		}
+		suffix, ok := strings.CutPrefix(wildcard, "*.")
+		if !ok || suffix == "" || strings.Contains(suffix, "*") {
+			t.Fatalf("invalid wildcard %q for %q", wildcard, value)
+		}
+	})
 }
 
 func TestStoreUsesConfigurationOrderForOverlappingCertificates(t *testing.T) {

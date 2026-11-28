@@ -3,9 +3,12 @@ package vault
 import (
 	"context"
 	"errors"
+	stdhttp "net/http"
+	"strings"
 	"testing"
 
 	vaultapi "github.com/hashicorp/vault/api"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,6 +62,21 @@ func TestAdapterPropagatesVaultReadError(t *testing.T) {
 	_, err := adapter.Read(t.Context(), "vault://secret/data/prod/tls?field=fullchain")
 	require.ErrorIs(t, err, vaultErr)
 	require.ErrorContains(t, err, `read vault secret "secret/data/prod/tls"`)
+}
+
+func TestAdapterRejectsOversizedSecret(t *testing.T) {
+	adapter := New(Options{Reader: &fakeReader{
+		secrets: map[string]*vaultapi.Secret{
+			"secret/data/prod/tls": {
+				Data: map[string]any{
+					"fullchain": strings.Repeat("a", material.MaxBytes+1),
+				},
+			},
+		},
+	}})
+
+	_, err := adapter.Read(t.Context(), "vault://secret/data/prod/tls?field=fullchain")
+	require.ErrorContains(t, err, "vault tls material source exceeds")
 }
 
 func TestAdapterRejectsMissingSecretAndField(t *testing.T) {
@@ -166,6 +184,37 @@ func TestAdapterRejectsInvalidLocations(t *testing.T) {
 			require.ErrorContains(t, err, test.want)
 		})
 	}
+}
+
+func TestAdapterDoesNotMutateCallerConfig(t *testing.T) {
+	config := &vaultapi.Config{
+		Address:    "http://127.0.0.1:1",
+		HttpClient: &stdhttp.Client{},
+	}
+	adapter := New(Options{Config: config, Address: "http://127.0.0.1:2", Token: "test-token"})
+
+	reader, err := adapter.vaultReader()
+	require.NoError(t, err)
+	require.NotNil(t, reader)
+	require.Equal(t, "http://127.0.0.1:1", config.Address)
+	require.Nil(t, config.HttpClient.Transport)
+}
+
+func TestAdapterDefaultsTokenEnvToVaultToken(t *testing.T) {
+	t.Setenv("VAULT_TOKEN", "env-token")
+	t.Setenv("VAULT_ADDR", "http://127.0.0.1:1")
+
+	reader, err := New(Options{}).vaultReader()
+	require.NoError(t, err)
+	require.NotNil(t, reader)
+}
+
+func TestAdapterRejectsMissingDefaultToken(t *testing.T) {
+	t.Setenv("VAULT_TOKEN", "")
+	t.Setenv("VAULT_ADDR", "http://127.0.0.1:1")
+
+	_, err := New(Options{}).vaultReader()
+	require.ErrorContains(t, err, "vault token environment variable VAULT_TOKEN is empty")
 }
 
 type readCall struct {

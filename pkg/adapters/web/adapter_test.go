@@ -1,10 +1,11 @@
-package http
+package web
 
 import (
 	stdhttp "net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +66,31 @@ func TestAdapterRejectsLargeBody(t *testing.T) {
 
 	_, err := New(Options{Client: server.Client(), MaxBytes: 3}).Read(t.Context(), server.URL)
 	require.ErrorContains(t, err, "exceeds 3 bytes")
+}
+
+func TestAdapterSendsNoCacheHeaders(t *testing.T) {
+	var received stdhttp.Header
+	server := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		received = r.Header.Clone()
+		_, _ = w.Write([]byte("cert"))
+	}))
+	defer server.Close()
+
+	_, err := New(Options{Client: server.Client()}).Read(t.Context(), server.URL)
+	require.NoError(t, err)
+	require.Equal(t, "no-cache", received.Get("Cache-Control"))
+	require.Equal(t, "no-cache", received.Get("Pragma"))
+}
+
+func TestAdapterAppliesRequestTimeout(t *testing.T) {
+	server := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte("cert"))
+	}))
+	defer server.Close()
+
+	_, err := New(Options{Client: server.Client(), Timeout: 20 * time.Millisecond}).Read(t.Context(), server.URL)
+	require.Error(t, err)
 }
 
 func withUser(rawURL, username, password string) string {

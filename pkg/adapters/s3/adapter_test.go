@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,6 +65,15 @@ func TestAdapterRejectsEmptyBody(t *testing.T) {
 
 	_, err := adapter.Read(t.Context(), "s3://cert-bucket/prod/fullchain.pem")
 	require.ErrorContains(t, err, "returned empty body")
+}
+
+func TestAdapterRejectsOversizedBody(t *testing.T) {
+	adapter := New(Options{
+		Client: &fakeClient{body: strings.Repeat("a", material.MaxBytes+1)},
+	})
+
+	_, err := adapter.Read(t.Context(), "s3://cert-bucket/prod/fullchain.pem")
+	require.ErrorContains(t, err, "s3 tls material source exceeds")
 }
 
 func TestAdapterRejectsInvalidLocations(t *testing.T) {

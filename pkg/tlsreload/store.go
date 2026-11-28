@@ -13,14 +13,17 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	execadapter "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/exec"
 	fileadapter "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/file"
-	httpadapter "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/http"
+	k8sadapter "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/k8s"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/adapters/web"
 )
 
 const (
 	defaultPollInterval  = 5 * time.Minute
 	defaultRetryInterval = 2 * time.Second
 	defaultPollJitter    = 0.10
+	defaultReloadTimeout = 30 * time.Second
 )
 
 // CertificateStatus describes the active and most recent reload state of one certificate.
@@ -41,6 +44,7 @@ type Store struct {
 	pollInterval    time.Duration
 	retryInterval   time.Duration
 	pollJitterRatio float64
+	reloadTimeout   time.Duration
 	logger          *slog.Logger
 	loaderOptions   loaderOptions
 
@@ -113,6 +117,7 @@ func New(ctx context.Context, config Config, options ...Option) (*Store, error) 
 		pollInterval:    config.PollInterval,
 		retryInterval:   config.RetryInterval,
 		pollJitterRatio: config.PollJitterRatio,
+		reloadTimeout:   config.ReloadTimeout,
 		logger:          runtime.logger,
 		loaderOptions: loaderOptions{
 			adapters: adapters,
@@ -134,7 +139,9 @@ func New(ctx context.Context, config Config, options ...Option) (*Store, error) 
 	var loadErrors []error
 	for _, id := range store.order {
 		entry := store.entries[id]
-		snapshot, loadErr := store.loadCertificate(storeCtx, entry)
+		loadCtx, cancel := store.withReloadTimeout(storeCtx)
+		snapshot, loadErr := store.loadCertificate(loadCtx, entry)
+		cancel()
 		if loadErr != nil {
 			entry.recordFailure(loadErr)
 			loadErrors = append(loadErrors, fmt.Errorf("load tls certificate %q: %w", id, loadErr))
@@ -199,15 +206,50 @@ func effectiveAdapters(config Config, options storeOptions) []Adapter {
 	if options.disableDefaultAdapters {
 		return append([]Adapter(nil), options.adapters...)
 	}
-	adapters := make([]Adapter, 0, 2+len(options.adapters))
-	adapters = append(adapters,
+	defaults := []Adapter{
 		fileadapter.New(),
-		httpadapter.New(httpadapter.Options{
+		web.New(web.Options{
 			AllowInsecure: config.AllowInsecureHTTP,
 			Client:        options.httpClient,
 		}),
-	)
+		execadapter.New(execadapter.Options{}),
+		k8sadapter.New(k8sadapter.Options{}),
+	}
+
+	provided := make(map[string]struct{})
+	for _, adapter := range options.adapters {
+		for _, scheme := range normalizedAdapterSchemes(adapter) {
+			provided[scheme] = struct{}{}
+		}
+	}
+	adapters := make([]Adapter, 0, len(defaults)+len(options.adapters))
+	for _, adapter := range defaults {
+		if !claimsAnyScheme(adapter, provided) {
+			adapters = append(adapters, adapter)
+		}
+	}
 	return append(adapters, options.adapters...)
+}
+
+func normalizedAdapterSchemes(adapter Adapter) []string {
+	if isNilAdapter(adapter) {
+		return nil
+	}
+	schemes := adapter.Schemes()
+	normalized := make([]string, 0, len(schemes))
+	for _, scheme := range schemes {
+		normalized = append(normalized, strings.ToLower(strings.TrimSpace(scheme)))
+	}
+	return normalized
+}
+
+func claimsAnyScheme(adapter Adapter, schemes map[string]struct{}) bool {
+	for _, scheme := range normalizedAdapterSchemes(adapter) {
+		if _, exists := schemes[scheme]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 // GetCertificate implements tls.Config.GetCertificate using the active SNI registry.

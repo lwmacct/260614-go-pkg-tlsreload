@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,4 +38,12 @@ func TestAdapterWatchPaths(t *testing.T) {
 func TestAdapterRejectsRemoteFileURI(t *testing.T) {
 	_, err := New().Read(t.Context(), "file://example.com/fullchain.pem")
 	require.ErrorContains(t, err, "invalid file uri")
+}
+
+func TestAdapterRejectsOversizedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fullchain.pem")
+	require.NoError(t, os.WriteFile(path, make([]byte, material.MaxBytes+1), 0o600))
+
+	_, err := New().Read(t.Context(), path)
+	require.ErrorContains(t, err, "file tls material source exceeds")
 }

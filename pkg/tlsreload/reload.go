@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	locationpkg "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/location"
 )
 
 var errNoLocalWatchSources = errors.New("tls reload has no local file sources to watch")
@@ -76,7 +77,9 @@ func (s *Store) reloadOne(ctx context.Context, id string, force bool) error {
 	entry.reloadMu.Lock()
 	defer entry.reloadMu.Unlock()
 
-	next, err := s.loadCertificate(ctx, entry)
+	loadCtx, cancel := s.withReloadTimeout(ctx)
+	defer cancel()
+	next, err := s.loadCertificate(loadCtx, entry)
 	if err != nil {
 		entry.recordFailure(err)
 		return fmt.Errorf("reload tls certificate %q: %w", id, err)
@@ -100,6 +103,13 @@ func (s *Store) reloadOne(ctx context.Context, id string, force bool) error {
 		"not_after", next.notAfter,
 	)
 	return nil
+}
+
+func (s *Store) withReloadTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if s.reloadTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, s.reloadTimeout)
 }
 
 func (s *Store) loadCertificate(ctx context.Context, entry *certificateEntry) (*certificateSnapshot, error) {
@@ -208,10 +218,13 @@ func certificateServerNames(leaf *x509.Certificate) []string {
 }
 
 func normalizeServerName(value string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(value)), ".")
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(value)), ".")
 }
 
 func wildcardServerName(serverName string) string {
+	if strings.Contains(serverName, "*") {
+		return ""
+	}
 	_, suffix, found := strings.Cut(serverName, ".")
 	if !found {
 		return ""
@@ -225,7 +238,7 @@ func (s *Store) newWatcher() (*fsnotify.Watcher, map[string][]string, error) {
 	for _, id := range s.order {
 		entry := s.entries[id]
 		for _, location := range []string{entry.source.Certificate, entry.source.PrivateKey} {
-			_, scheme := parseLocation(location)
+			scheme := locationpkg.Scheme(location)
 			adapter := s.loaderOptions.adapters[scheme]
 			watcherAdapter, ok := adapter.(Watcher)
 			if !ok {

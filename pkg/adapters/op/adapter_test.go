@@ -3,6 +3,9 @@ package op
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	opsdk "github.com/1password/onepassword-sdk-go"
@@ -15,18 +18,18 @@ func TestAdapterScheme(t *testing.T) {
 
 func TestAdapterReadsWithExplicitToken(t *testing.T) {
 	var captured factoryCall
-	restoreSecretsResolver(t, func(
+	restoreClientFactory(t, func(
 		_ context.Context,
 		token, integrationName, integrationVersion string,
-	) (opsdk.SecretsAPI, error) {
+	) (client, error) {
 		captured = factoryCall{
 			token:              token,
 			integrationName:    integrationName,
 			integrationVersion: integrationVersion,
 		}
-		return fakeSecrets{values: map[string]string{
+		return fakeClient{secrets: fakeSecrets{values: map[string]string{
 			"op://vault/item/fullchain": "cert",
-		}}, nil
+		}}}, nil
 	})
 
 	adapter := New(Options{
@@ -49,18 +52,18 @@ func TestAdapterReadsTokenFromEnvironmentWithDefaults(t *testing.T) {
 	t.Setenv("OP_TEST_VALUE", "env-value")
 
 	var captured factoryCall
-	restoreSecretsResolver(t, func(
+	restoreClientFactory(t, func(
 		_ context.Context,
 		token, integrationName, integrationVersion string,
-	) (opsdk.SecretsAPI, error) {
+	) (client, error) {
 		captured = factoryCall{
 			token:              token,
 			integrationName:    integrationName,
 			integrationVersion: integrationVersion,
 		}
-		return fakeSecrets{values: map[string]string{
+		return fakeClient{secrets: fakeSecrets{values: map[string]string{
 			"op://vault/item/privkey": "key",
-		}}, nil
+		}}}, nil
 	})
 
 	body, err := New(Options{TokenEnv: "OP_TEST_VALUE"}).Read(t.Context(), "op://vault/item/privkey")
@@ -77,12 +80,12 @@ func TestAdapterRejectsMissingEnvironmentToken(t *testing.T) {
 	envName := "OP_EMPTY_" + "VALUE"
 	unexpectedErr := errors.New("unexpected resolver factory call")
 	t.Setenv(envName, "")
-	restoreSecretsResolver(t, func(
+	restoreClientFactory(t, func(
 		context.Context,
 		string,
 		string,
 		string,
-	) (opsdk.SecretsAPI, error) {
+	) (client, error) {
 		t.Fatal("resolver factory must not be called")
 		return nil, unexpectedErr
 	})
@@ -93,12 +96,12 @@ func TestAdapterRejectsMissingEnvironmentToken(t *testing.T) {
 
 func TestAdapterPropagatesFactoryError(t *testing.T) {
 	factoryErr := errors.New("factory failed")
-	restoreSecretsResolver(t, func(
+	restoreClientFactory(t, func(
 		context.Context,
 		string,
 		string,
 		string,
-	) (opsdk.SecretsAPI, error) {
+	) (client, error) {
 		return nil, factoryErr
 	})
 
@@ -108,17 +111,104 @@ func TestAdapterPropagatesFactoryError(t *testing.T) {
 
 func TestAdapterPropagatesResolveError(t *testing.T) {
 	resolveErr := errors.New("resolve failed")
-	restoreSecretsResolver(t, func(
+	restoreClientFactory(t, func(
 		context.Context,
 		string,
 		string,
 		string,
-	) (opsdk.SecretsAPI, error) {
-		return fakeSecrets{err: resolveErr}, nil
+	) (client, error) {
+		return fakeClient{secrets: fakeSecrets{err: resolveErr}}, nil
 	})
 
 	_, err := New(Options{Token: "direct-value"}).Read(t.Context(), "op://vault/item/fullchain")
 	require.ErrorIs(t, err, resolveErr)
+}
+
+func TestAdapterReusesClientAcrossReads(t *testing.T) {
+	var calls int
+	restoreClientFactory(t, func(
+		context.Context,
+		string,
+		string,
+		string,
+	) (client, error) {
+		calls++
+		return fakeClient{secrets: fakeSecrets{values: map[string]string{
+			"op://vault/item/fullchain": "cert",
+		}}}, nil
+	})
+
+	adapter := New(Options{Token: "direct-value"})
+	for range 3 {
+		body, err := adapter.Read(t.Context(), "op://vault/item/fullchain")
+		require.NoError(t, err)
+		require.Equal(t, "cert", string(body))
+	}
+	require.Equal(t, 1, calls)
+}
+
+func TestAdapterCachesClientPerToken(t *testing.T) {
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	restoreClientFactory(t, func(
+		_ context.Context,
+		token, _, _ string,
+	) (client, error) {
+		mu.Lock()
+		calls[token]++
+		mu.Unlock()
+		return fakeClient{secrets: fakeSecrets{values: map[string]string{
+			"op://vault/item/fullchain": "cert",
+		}}}, nil
+	})
+
+	adapter := New(Options{})
+	adapter.Token = "token-a"
+	_, err := adapter.Read(t.Context(), "op://vault/item/fullchain")
+	require.NoError(t, err)
+	adapter.Token = "token-b"
+	_, err = adapter.Read(t.Context(), "op://vault/item/fullchain")
+	require.NoError(t, err)
+
+	require.Equal(t, map[string]int{"token-a": 1, "token-b": 1}, calls)
+}
+
+func TestAdapterConcurrentReadsCreateOneClient(t *testing.T) {
+	var calls atomic.Int64
+	restoreClientFactory(t, func(
+		context.Context,
+		string,
+		string,
+		string,
+	) (client, error) {
+		calls.Add(1)
+		return fakeClient{secrets: fakeSecrets{values: map[string]string{
+			"op://vault/item/fullchain": "cert",
+		}}}, nil
+	})
+
+	adapter := New(Options{Token: "direct-value"})
+	const readers = 16
+	errs := make(chan error, readers)
+	var waitGroup sync.WaitGroup
+	for range readers {
+		waitGroup.Go(func() {
+			body, err := adapter.Read(t.Context(), "op://vault/item/fullchain")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if string(body) != "cert" {
+				errs <- fmt.Errorf("unexpected secret %q", body)
+			}
+		})
+	}
+	waitGroup.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(1), calls.Load())
 }
 
 type factoryCall struct {
@@ -132,6 +222,14 @@ type fakeSecrets struct {
 	err    error
 }
 
+type fakeClient struct {
+	secrets opsdk.SecretsAPI
+}
+
+func (c fakeClient) Secrets() opsdk.SecretsAPI {
+	return c.secrets
+}
+
 func (s fakeSecrets) Resolve(_ context.Context, secretReference string) (string, error) {
 	if s.err != nil {
 		return "", s.err
@@ -143,15 +241,15 @@ func (s fakeSecrets) ResolveAll(context.Context, []string) (opsdk.ResolveAllResp
 	return opsdk.ResolveAllResponse{}, nil
 }
 
-func restoreSecretsResolver(
+func restoreClientFactory(
 	t *testing.T,
-	replacement func(context.Context, string, string, string) (opsdk.SecretsAPI, error),
+	replacement func(context.Context, string, string, string) (client, error),
 ) {
 	t.Helper()
 
-	previous := newSecretsResolver
-	newSecretsResolver = replacement
+	previous := newClient
+	newClient = replacement
 	t.Cleanup(func() {
-		newSecretsResolver = previous
+		newClient = previous
 	})
 }

@@ -7,10 +7,9 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
-)
 
-const (
-	maxTLSMaterialBytes = 4 << 20
+	locationpkg "github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/location"
+	"github.com/lwmacct/260614-go-pkg-tlsreload/pkg/internal/material"
 )
 
 type loaderOptions struct {
@@ -34,7 +33,7 @@ func readTLSLocation(ctx context.Context, location string, options loaderOptions
 		return nil, err
 	}
 
-	_, scheme := parseLocation(location)
+	scheme := locationpkg.Scheme(location)
 	adapter := options.adapters[scheme]
 	if adapter == nil {
 		return nil, fmt.Errorf("unsupported tls material scheme %q", scheme)
@@ -43,12 +42,12 @@ func readTLSLocation(ctx context.Context, location string, options loaderOptions
 	if err != nil {
 		return nil, err
 	}
-	if len(body) > maxTLSMaterialBytes {
-		source := scheme
-		if source == "" {
-			source = "file"
-		}
-		return nil, fmt.Errorf("%s tls material source exceeds %d bytes", source, maxTLSMaterialBytes)
+	source := scheme
+	if source == "" {
+		source = "file"
+	}
+	if err := material.Validate(body, source); err != nil {
+		return nil, err
 	}
 	return body, nil
 }
@@ -59,11 +58,10 @@ func normalizeTLSLocation(value string) (string, error) {
 		return "", nil
 	}
 
-	parsed, err := url.Parse(trimmed)
+	parsed, scheme, err := locationpkg.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("parse tls material location: %w", err)
 	}
-	scheme := strings.ToLower(parsed.Scheme)
 	switch scheme {
 	case "":
 		return filepath.Clean(trimmed), nil
@@ -82,17 +80,9 @@ func normalizeTLSLocation(value string) (string, error) {
 	}
 }
 
-func parseLocation(location string) (*url.URL, string) {
-	parsed, err := url.Parse(location)
-	if err != nil {
-		return &url.URL{}, ""
-	}
-	return parsed, strings.ToLower(parsed.Scheme)
-}
-
 func redactLocation(location string) string {
-	parsed, scheme := parseLocation(location)
-	if scheme == "" || parsed.User == nil {
+	parsed, scheme, err := locationpkg.Parse(location)
+	if err != nil || scheme == "" || parsed.User == nil {
 		return location
 	}
 	redacted := *parsed
